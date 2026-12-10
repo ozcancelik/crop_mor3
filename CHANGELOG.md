@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.5.0
+- **2.3K / 3.1K / 3.5K full-width preview:** LiveView now shows the recorded width (two Eeko passes per frame, 30 fps) instead of the centre 1920 px (2.3K/3.1K ~99%, 3.5K ~93% of the width), on 1.1.3 and 1.2.3. The preview stays live and untorn while recording, and comes back after recording. Canon's bottom info bar is hidden in all 1:1 crop presets. The letterbox bars stay in place while a Canon dialog (e.g. ISO) is open.
+- **Hi-res stop handshake:** after a recording in 2.3K/3.1K/3.5K, `mlv_lite` waits for `crop_rec` to finish the preview pass before pausing LiveView. Fixes `Err 70` when stopping (or when the card fills up) in these presets.
+- **LJ92 Huffman: Dynamic (experimental):** new third choice next to Canon / Optimized. The table is measured from the picture at record start and re-measured every 8 frames, then switched between frames. Works for 8–14-bit. Measured on 5D3: about −5% vs Optimized on a moving 12-bit clip, −14% vs Canon at 14-bit ISO 100, −18% vs Optimized at 11-bit ISO 100. 14-bit can now be smaller too. Canon's table is still restored after every recording.
+- **LJ92 Huffman setting is now saved** (before, it went back to Canon after every restart). The table status moved to the bottom help line.
+- **1x3 + PAL 25p freeze fixed:** 1x3 presets with Canon 1080p25 froze the camera (red LED, battery pull). 24p/30p were not affected.
+- **FPS override off in 3x3 / 5.4K:** turning FPS override off could freeze LiveView in the 3x3 presets and 5.4K 2040p; the preset's own frame timing is now put back.
+- **1x3 preset switch:** no more stale garbage in the preview when switching into 5.4K / 5.7K.
+- **`mlv_play`:** no more flicker of the bottom bar and the delete prompt (also in the EOS-M drop-in).
+- **Source clean-up:** unused experiment tables (`cm_wr_f1.h`, `cm_wr_f2.h`, `cm_wr_tables.h`), debug logs and test code removed. No change in behaviour.
+
 ## v0.4.0
 - **Smaller lossless files (experimental):** new `mlv_lite` option **Movie → RAW video → LJ92 Huffman: Canon / Optimized** (default Canon). With Optimized, lossless 8–12-bit clips use a Huffman table made for their bit depth instead of Canon's 14-bit table. Tested on 5D3 1.1.3 and 1.2.3: about −15 to −25% at 12-bit and −30 to −45% at 10/11-bit (larger gains at low ISO). 14-bit stays on Canon's table. Canon's table is put back after every recording, so CR2 photos are not affected. The module only switches tables when the camera's table passes a CRC32 check; Canon's table is not stored in the source.
 - **1x3 line at row 1288 fixed (all tall modes):** in 8–12-bit lossless, a dark line could appear on the left half of row 1288. The module now uses a fixed copy of Canon's HIV correction table for the full frame height.

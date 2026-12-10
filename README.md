@@ -9,7 +9,7 @@
 Magic Lantern modules for the **Canon EOS 5D Mark III** (plus an `mlv_play` drop-in for **EOS-M**):
 
 - **`crop_rec.mo`** (**Crop Mor3**) — Drop-in replacement for `crop_rec.mo` on 5D Mark III with EOS M-style `1:1 crop` (`1280p` / `1080p` / `816p` / `2.3K` / `3.1K` / `3.5K`), `1x3` tall anamorphic (`3.4K` / `4.5K` / `5.4K 2040p` / `5.7K`), and `3x3` High-FPS (`50/60p` / `45/48p Tall` / `2.40:1 Scope`) LiveView preview and RAW readout modes.
-- **`mlv_lite.mo`** — Matching `1x3` tall anamorphic (up to `2040p`), `1:1 crop`, & `3x3` High-FPS RAW recording (`10/12/14-bit` lossless & uncompressed) with clean `RAWC` binning metadata and symmetric framing guides. Experimental **LJ92 Huffman: Optimized** option for smaller 8–12-bit lossless files (about −15 to −25% at 12-bit, −30 to −45% at 10/11-bit).
+- **`mlv_lite.mo`** — Matching `1x3` tall anamorphic (up to `2040p`), `1:1 crop`, & `3x3` High-FPS RAW recording (`10/12/14-bit` lossless & uncompressed) with clean `RAWC` binning metadata and symmetric framing guides. Experimental **LJ92 Huffman: Optimized / Dynamic** options for smaller lossless files (Optimized: about −15 to −25% at 12-bit, −30 to −45% at 10/11-bit; Dynamic adapts the table to the picture while recording, 8–14-bit).
 - **`mlv_play.mo`** — Rewritten MLV player: gallery with thumbnails and clip details, real-time `.PRX` proxies with sound, LUTs and `.cube` files, 10/12/14-bit and LJ92. See [mlv_play](#mlv_play) below.
 
 > [!IMPORTANT]
@@ -33,12 +33,12 @@ In the **Movie → Crop Mor3** menu, press **SET** to cycle the readout family (
 | **1:1 crop** | `1280p (3:2)` | `1920×1280` | `1920×1280` | 33% | 33% | WYSIWYG (`x5`, pan with joystick) |
 | **1:1 crop** | `1080p (16:9)` | `1920×1080` | `1920×1080` | 33% | 28% | WYSIWYG (`x5`, pan with joystick) |
 | **1:1 crop** | `816p (2.35:1)` | `1920×816` | `1920×816` | 33% | 21% | WYSIWYG (`x5`, pan with joystick) |
-| **1:1 crop** | `2.3K (16:9)` | `2336×1312` | `2336×1312` | 41% | 34% | Centered 1920 px (`x5`) |
-| **1:1 crop** | `3.1K (2.35:1)` | `3104×1320` | `3104×1320` | 54% | 34% | Centered 1920 px (`x5`) |
-| **1:1 crop** | `3.5K (2.71:1)` | `3584×1320` | `3584×1320` | 62% | 34% | Centered 1920 px (`x5`) |
+| **1:1 crop** | `2.3K (16:9)` | `2336×1312` | `2336×1312` | 41% | 34% | WYSIWYG (`x5`, full width) |
+| **1:1 crop** | `3.1K (2.35:1)` | `3104×1320` | `3104×1320` | 54% | 34% | WYSIWYG (`x5`, full width) |
+| **1:1 crop** | `3.5K (2.71:1)` | `3584×1320` | `3584×1320` | 62% | 34% | WYSIWYG (`x5`, ~93% of width) |
 | **1x3** | `3.4K (16:9)` | `1136×1920` (24p) | `3408×1920` | 59% | 50% | WYSIWYG |
 | **1x3** | `4.5K (2.35:1)` | `1504×1920` (24p) | `4512×1920` | 78% | 50% | WYSIWYG |
-| **1x3** | `5.4K (2040p)` | `1808×2040` (24p) | `5424×2040` | 94% | 53% | WYSIWYG |
+| **1x3** | `5.4K (2040p)` | `1808×2040` (24p) | `5424×2040` | 94% | 53% | WYSIWYG (~93% of height) |
 | **1x3** | `5.7K (3:1 Max)` | `1920×1920` (24p) | `5760×1920` | 100% | 50% | WYSIWYG |
 | **3x3** | `50/60p (HFR)` | `1920×800` (60p) / `1920×960` (50p) | `1920×800` / `1920×960` | 100% | 63% / 75% | WYSIWYG (Canon 720p mode) |
 | **3x3** | `45/48p Tall` | `1920×1040` (48p) / `1920×1080` (45p) | `1920×1040` / `1920×1080` | 100% | 81% / 84% | WYSIWYG (Canon 720p mode) |
@@ -114,16 +114,16 @@ Playback bar: Grid · ◀◀ · pause · ▶▶ · quality (color / fast / super
 
 ## Limitations
 
-- **2.3K–3.5K preview:** these modes record a wider window, but LiveView shows only the center 1920 px.
 - **5.4K (2040p)** is 24p only.
 - **Tall height:** 1x3 modes read at most 1920 lines (2040 in 5.4K). Taller readouts were unstable (black level drops), so they are not offered.
+- **Preview vs. recording:** the preview never shows more than the recording, but on some presets the recording is slightly larger. 3.5K preview shows ~93% of the recorded width; 5.4K (2040p) preview shows ~93% of the recorded height. Other presets differ by under 1% (a few pixels at the edges).
 - **Firmware:** 5D Mark III 1.1.3 and 1.2.3 only. EOS-M gets `mlv_play` only.
 - **mlv_play:** sound plays only during proxy playback.
 
 ## Experimental / not tested
 
 - **Cards:** all modes were tested on an SD card with an overclocked bus (`sd_uhs`). CF cards and long takes are not tested yet.
-- **LJ92 Huffman: Optimized** is experimental. Files open in MLV App and in `mlv_play`; other tools that ship their own LJ92 decoder are not tested. Leave it on **Canon** if in doubt.
+- **LJ92 Huffman: Optimized / Dynamic** are experimental. Files open in MLV App and in `mlv_play`; other tools that ship their own LJ92 decoder are not tested. Leave it on **Canon** if in doubt.
 
 ---
 

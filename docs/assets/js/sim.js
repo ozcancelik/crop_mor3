@@ -30,7 +30,7 @@
         { name: '816p (2.35:1)', tag: '816p', ctag: '3x 2.35', ar: '2.35:1', w: 1920, h: 816, hires: false },
         { name: '2.3K (16:9)', tag: '2.3K', ctag: '2.3K', ar: '16:9', w: 2336, h: 1312, hires: true },
         { name: '3.1K (2.35:1)', tag: '3.1K', ctag: '3.1K', ar: '2.35:1', w: 3104, h: 1320, hires: true },
-        { name: '3.5K (2.71:1)', tag: '3.5K', ctag: '3.5K', ar: '2.71:1', w: 3584, h: 1320, hires: true },
+        { name: '3.5K (2.71:1)', tag: '3.5K', ctag: '3.5K', ar: '2.71:1', w: 3584, h: 1320, hires: true, lvW: 3328 },
       ],
     },
     {
@@ -69,9 +69,9 @@
     },
     {
       title: '1:1 crop · every photosite, 1080p to 3.5K',
-      body: 'An unbinned window from the sensor center, one photosite per pixel. 1280p, 1080p and 816p are WYSIWYG and pan with the joystick. 2.3K to 3.5K show the center 1920 px in LiveView.',
+      body: 'An unbinned window from the sensor center, one photosite per pixel. 1280p, 1080p and 816p are WYSIWYG and pan with the joystick. 2.3K to 3.5K show (almost) the full width in LiveView (3.5K: ~93%).',
       good: 'Telephoto reach and maximum detail. No moiré.',
-      watch: 'x5 LiveView runs at 29.776 fps: set FPS override to 23.976 for 24p. 2.3K+ needs a fast CF card.',
+      watch: 'x5 LiveView runs at 29.776 fps: set FPS override to 23.976 for 24p. 2.3K+ needs a fast card.',
     },
     {
       title: '1x3 anamorphic · full width, up to 5.7K',
@@ -119,7 +119,7 @@
       Object.assign(g, { rawW: 1920, rawH: 1080, binX: 3, binY: 3, label: 'Crop Mor3 OFF', tag: '1080p', ar: '16:9', ctag: '' });
     } else if (f === 1) {
       const P = FAMILIES[1].presets[p];
-      Object.assign(g, { rawW: P.w, rawH: P.h, binX: 1, binY: 1, label: `1:1 crop (${P.tag})`, tag: P.tag, ctag: P.ctag, ar: P.ar, hires: P.hires });
+      Object.assign(g, { rawW: P.w, rawH: P.h, binX: 1, binY: 1, label: `1:1 crop (${P.tag})`, tag: P.tag, ctag: P.ctag, ar: P.ar, hires: P.hires, lvW: P.lvW || 0 });
     } else if (f === 2) {
       const t = TALL[state.fps];
       const P = FAMILIES[2].presets[p];
@@ -152,8 +152,8 @@
     g.sy = cy - g.sensorH / 2;
     g.cap = { x: g.sx, y: g.sy, w: g.sensorW, h: g.sensorH };
 
-    // what the 3:2 LCD shows: x5 modes show a 1920-wide 1:1 window, the others the capture width
-    const vw = g.x5 ? 1920 : g.sensorW;
+    // what the 3:2 LCD shows: 1280p/1080p/816p a 1920-wide 1:1 window, 3.5K the centre 3328 px (~93%), the others the capture width
+    const vw = g.x5 && !g.hires ? 1920 : g.lvW || g.sensorW;
     const vh = vw / 1.5;
     g.view = { x: clamp(cx - vw / 2, 0, SENSOR.w - vw), y: clamp(cy - vh / 2, 0, SENSOR.h - vh), w: vw, h: vh };
 
@@ -552,10 +552,10 @@
     const f = FAMILIES[g.family];
     if (g.family === 0) return [];
     let help = '1:1 center crop (3x), true WYSIWYG LiveView.';
-    if (g.hires) help = '1:1 Hi-Res center crop (fast CF recommended). Centered LiveView.';
+    if (g.hires) help = '1:1 Hi-Res center crop, full-width WYSIWYG. Fast card needed.';
     if (g.family === 2) help = `1x3 anamorphic -> ${resX(g.outW, g.outH)} desqueezed @ ${state.fps}p, WYSIWYG.`;
     if (g.family === 3) help = `3x3 full-frame High FPS (${resX(g.rawW, g.rawH)} @ ${g.hfpsVal}p).`;
-    const outInfo = g.family === 2 ? '1x3 WYSIWYG' : g.family === 3 ? '3x3 FF' : g.hires ? '1:1 Center' : '1:1 WYSIWYG';
+    const outInfo = g.family === 2 ? '1x3 WYSIWYG' : g.family === 3 ? '3x3 FF' : '1:1 WYSIWYG';
     const rinfo = g.family === 3 ? `${resX(g.rawW, g.rawH)} ${g.hfpsVal}p` : resX(g.rawW, g.rawH);
     return [
       { name: 'Preset:', value: f.presets[g.preset].name, rinfo, help },
@@ -909,7 +909,7 @@
     $('rec-tags').innerHTML = chips.map((c) => `<span>${c}</span>`).join('');
     $('rec-note').textContent = raw
       ? (g.family === 2 ? 'Squeezed 3:1. Stretch ×3 in post (automatic via RAWC).' : 'Same as the final image. No desqueeze.')
-      : (g.canPan ? 'Pan with the joystick or arrow keys in LiveView.' : g.hires ? 'LiveView shows the center 1920 px. All of this is recorded.' : 'Cut from the 5760×3840 photo at the real sensor position.');
+      : (g.canPan ? 'Pan with the joystick or arrow keys in LiveView.' : g.hires ? (g.lvW ? `LiveView shows the centre ${g.lvW} px (~${Math.round(100 * g.lvW / g.sensorW)}%); the recording is a little wider.` : 'LiveView shows the full recorded width.') : 'Cut from the 5760×3840 photo at the real sensor position.');
   }
 
   function dimScene(ctx, d) {
@@ -950,10 +950,6 @@
     }
     ctx.strokeStyle = '#f0a43a'; ctx.lineWidth = 2;
     ctx.strokeRect(rx, ry, rw, rh);
-    if (g.hires) {
-      ctx.setLineDash([5, 4]); ctx.strokeStyle = 'rgba(255,255,255,0.7)'; ctx.lineWidth = 1;
-      ctx.strokeRect(d.x + g.view.x * s, ry + 3, g.view.w * s, rh - 6); ctx.setLineDash([]);
-    }
 
     ctx.font = '600 13px ui-monospace, Menlo, monospace';
     label(ctx, `read: ${res(g.sensorW, g.sensorH)}`, rx + 6, ry + 6, '#f0a43a');

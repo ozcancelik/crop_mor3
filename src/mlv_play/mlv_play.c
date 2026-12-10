@@ -39,12 +39,7 @@
 #include <vram.h>
 #include <imgconv.h>
 
-/* crop-mood build switches:
- * MLV_PLAY_PERF:  on-screen timings, automatic benchmark (ML/LOGS/MLVBENCH.TXT), RATE/MENU test keys
- * MLV_PLAY_PROXY: build / play .PRX proxies (not yet tested on camera) */
-#ifndef MLV_PLAY_PERF
-#define MLV_PLAY_PERF  0
-#endif
+/* crop-mood build switch MLV_PLAY_PROXY: build / play .PRX proxies */
 #ifndef MLV_PLAY_PROXY
 #define MLV_PLAY_PROXY 1
 #endif
@@ -195,219 +190,12 @@ typedef struct
     uint16_t blackLevel;
     uint16_t whiteLevel;
     uint32_t allocSize;
-    uint32_t filledSize;   /* bench rn: frame_size this buffer already holds data for */
     uint32_t frameIndex;   /* VIDF frameNumber */
     uint32_t totalFrames;  /* total frames in clip for progress bar */
     uint32_t isProxy;      /* frameBufferAligned holds a PRX frame, not raw data */
 } frame_buf_t;
 
-/* --- perf instrumentation (crop-mood 5D3) ---
- * per-frame timings in microseconds, summed over a 1 s window and shown on line 3 */
-typedef struct
-{
-    uint32_t read_us;      /* FIO_ReadFile of VIDF payload */
-    uint32_t read_bytes;
-    uint32_t dec_us;       /* lossless_decompress_raw */
-    uint32_t read_frames;
-    uint32_t read_calls;
-    uint32_t render_us;    /* mlv_play_render_frame (incl. LUT build) */
-    uint32_t render_frames;
-} perf_acc_t;
-
-static perf_acc_t perf_acc;           /* accumulating window */
-static char perf_line[SCREEN_MSG_LEN];
-static char perf_line2[SCREEN_MSG_LEN];
-static uint64_t perf_win_start = 0;
-static uint32_t sp_auto = 0;
-static uint32_t mlv_play_read_mode = 0;   /* 0: full frame, 1: rows needed by super (2x lines), 2: rows4 (4x lines, half the rows) */
-static uint32_t mlv_play_bench = 0;       /* 0: off, 1: read only (no render), 2: render only (no card read) */
-static const char *mlv_play_read_names[] = { "full", "rows", "rows4", "full-u" };   /* full-u: old unaligned read */
-static const char *mlv_play_bench_names[] = { "off", "rd", "rn", "seq" };   /* 1 if super was forced because stock can't render the format */
-static uint32_t perf_lut_us = 0;      /* render overhead with zero lines (LUT + malloc) */
-static char prx_status[16] = "-";
-static uint32_t perf_render_max = 0;
-static uint64_t perf_last_frame_us = 0;
-static uint32_t perf_gap_max = 0;      /* longest pause between rendered frames in this window */
-
-/* --- automatic benchmark: runs once per opened file, no keys needed ---
- * 4 phases x 4 one-second windows (first window of each phase discarded),
- * results shown on screen and appended to ML/LOGS/MLVBENCH.TXT */
-#define AB_PHASES 4
-#define AB_WINDOWS 4
-static const struct { uint8_t read_mode; uint8_t bench; const char *name; } ab_phases[AB_PHASES] =
-{
-    { 0, 0, "normal     " },
-    { 0, 1, "read only  " },
-    { 0, 2, "render only" },
-    { 0, 3, "seq test   " },
-};
-static int ab_phase = -1;          /* -1: idle, 0..AB_PHASES-1: running, AB_PHASES: done */
-static int ab_window = 0;
-static perf_acc_t ab_sum;
-static uint32_t ab_sum_dt = 0;
-static char ab_file[SCREEN_MSG_LEN];
-static char ab_status[SCREEN_MSG_LEN];
-static char ab_result[AB_PHASES][SCREEN_MSG_LEN];
-
-/* phase 4: one-shot read pattern test done by the reader task (bench mode 3) */
-static volatile int seq_state = 0;          /* 0: pending, 1: running, 2: done */
-static char seq_result[SCREEN_MSG_LEN];
-
-static void ab_set_phase(int phase)
-{
-    seq_state = 0;
-    ab_phase = phase;
-    ab_window = 0;
-    ab_sum_dt = 0;
-    memset(&ab_sum, 0, sizeof(ab_sum));
-    if (phase >= 0 && phase < AB_PHASES)
-    {
-        mlv_play_read_mode = ab_phases[phase].read_mode;
-        mlv_play_bench = ab_phases[phase].bench;
-        snprintf(ab_status, SCREEN_MSG_LEN, "AUTO TEST %d/%d: %s ...", phase + 1, AB_PHASES, ab_phases[phase].name);
-    }
-    else
-    {
-        mlv_play_read_mode = 0;
-        mlv_play_bench = 0;
-    }
-}
-
-static void ab_start(const char *file)
-{
-    strncpy(ab_file, file, SCREEN_MSG_LEN - 1);
-    ab_file[SCREEN_MSG_LEN - 1] = 0;
-    for (int i = 0; i < AB_PHASES; i++)
-    {
-        ab_result[i][0] = 0;
-    }
-    ab_set_phase(0);
-}
-
-static void ab_write_log()
-{
-    static char buf[6 * SCREEN_MSG_LEN];
-    snprintf(buf, sizeof(buf), "%s\n", ab_file);
-    for (int i = 0; i < AB_PHASES; i++)
-    {
-        int n = strlen(buf);
-        snprintf(buf + n, sizeof(buf) - n, "  %s\n", ab_result[i]);
-    }
-    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/MLVBENCH.TXT");
-    if (f)
-    {
-        FIO_WriteFile(f, buf, strlen(buf));
-        FIO_CloseFile(f);
-        snprintf(ab_status, SCREEN_MSG_LEN, "TEST DONE - saved to ML/LOGS/MLVBENCH.TXT");
-    }
-    else
-    {
-        snprintf(ab_status, SCREEN_MSG_LEN, "TEST DONE (log write failed)");
-    }
-}
-
-static void ab_window_done(perf_acc_t *a, uint32_t dt, uint32_t gap_max)
-{
-    if (ab_phase < 0 || ab_phase >= AB_PHASES)
-    {
-        return;
-    }
-    if (ab_phases[ab_phase].bench == 3)
-    {
-        if (seq_state == 2)
-        {
-            snprintf(ab_result[ab_phase], SCREEN_MSG_LEN, "%s", seq_result);
-            if (ab_phase + 1 < AB_PHASES)
-            {
-                ab_set_phase(ab_phase + 1);
-            }
-            else
-            {
-                ab_set_phase(AB_PHASES);
-                ab_write_log();
-            }
-        }
-        return;
-    }
-    if (gap_max > 500000)
-    {
-        /* clip restarted / file reopened in this window: ignore it, phase gets one more window */
-        return;
-    }
-    if (ab_window > 0)
-    {
-        ab_sum.read_us += a->read_us;
-        ab_sum.read_bytes += a->read_bytes;
-        ab_sum.dec_us += a->dec_us;
-        ab_sum.read_frames += a->read_frames;
-        ab_sum.read_calls += a->read_calls;
-        ab_sum.render_us += a->render_us;
-        ab_sum.render_frames += a->render_frames;
-        ab_sum_dt += dt;
-    }
-    ab_window++;
-    if (ab_window < AB_WINDOWS)
-    {
-        return;
-    }
-
-    uint32_t rf = MAX(ab_sum.read_frames, 1);
-    uint32_t nf = MAX(ab_sum.render_frames, 1);
-    uint32_t fps10 = ab_sum_dt ? (uint32_t)((uint64_t)ab_sum.render_frames * 10000000ULL / ab_sum_dt) : 0;
-    snprintf(ab_result[ab_phase], SCREEN_MSG_LEN, "%s %d.%dfps rd %dms %dK x%d dec %d rn %dms",
-        ab_phases[ab_phase].name, fps10 / 10, fps10 % 10,
-        ab_sum.read_us / rf / 1000, ab_sum.read_bytes / rf / 1024, ab_sum.read_calls / rf,
-        ab_sum.dec_us / rf / 1000, ab_sum.render_us / nf / 1000);
-
-    if (ab_phase + 1 < AB_PHASES)
-    {
-        ab_set_phase(ab_phase + 1);
-    }
-    else
-    {
-        ab_set_phase(AB_PHASES);
-        ab_write_log();
-    }
-}
-
-static void perf_window_tick()
-{
-    uint64_t now = get_us_clock();
-    if (!perf_win_start)
-    {
-        perf_win_start = now;
-        return;
-    }
-    uint32_t dt = (uint32_t)(now - perf_win_start);
-    if (dt < 1000000)
-    {
-        return;
-    }
-
-    perf_acc_t a = perf_acc;
-    memset(&perf_acc, 0, sizeof(perf_acc));
-    perf_win_start = now;
-
-    uint32_t rf = MAX(a.read_frames, 1);
-    uint32_t nf = MAX(a.render_frames, 1);
-    uint32_t fps10 = (uint32_t)((uint64_t)a.render_frames * 10000000ULL / dt);
-    /* MB/s of the read itself (bytes / read time) */
-    uint32_t mbs = a.read_us ? (uint32_t)((uint64_t)a.read_bytes / a.read_us) : 0;
-
-    snprintf(perf_line, SCREEN_MSG_LEN, "%d.%dfps rd %dms %dK x%d %dMB/s dec %dms",
-        fps10 / 10, fps10 % 10, a.read_us / rf / 1000, a.read_bytes / rf / 1024, a.read_calls / rf, mbs, a.dec_us / rf / 1000);
-    snprintf(perf_line2, SCREEN_MSG_LEN, "rn %dms max %d %s%s %s b:%s prx:%s",
-        a.render_us / nf / 1000, perf_render_max / 1000, sp_auto ? "auto-" : "",
-        mlv_play_quality == MLV_PLAY_QUALITY_SUPER ? "super" : mlv_play_quality ? "fast" : "color",
-        mlv_play_read_names[mlv_play_read_mode], mlv_play_bench_names[mlv_play_bench], prx_status);
-    perf_render_max = 0;
-    ab_window_done(&a, dt, perf_gap_max);
-    perf_gap_max = 0;
-    if (mlv_play_quality != MLV_PLAY_QUALITY_SUPER && !sp_auto)
-    {
-        perf_lut_us = 0;    /* stock: re-measure next frame */
-    }
-}
+static uint32_t sp_auto = 0;          /* 1 if super was forced because stock can't render the format */
 
 /* set up two queues - one with empty buffers and one with buffers to render */
 static struct msg_queue *mlv_play_queue_empty;
@@ -806,30 +594,6 @@ static void mlv_play_osd_audio(char *msg, uint32_t msg_len, uint32_t selected)
     }
 }
 
-static void mlv_play_osd_readmode(char *msg, uint32_t msg_len, uint32_t selected)
-{
-    if(selected)
-    {
-        mlv_play_read_mode = MOD(mlv_play_read_mode + 1, 4);
-    }
-    if(msg)
-    {
-        snprintf(msg, msg_len, "rd:%s", mlv_play_read_names[mlv_play_read_mode]);
-    }
-}
-
-static void mlv_play_osd_bench(char *msg, uint32_t msg_len, uint32_t selected)
-{
-    if(selected)
-    {
-        mlv_play_bench = MOD(mlv_play_bench + 1, 4);
-    }
-    if(msg)
-    {
-        snprintf(msg, msg_len, "bench:%s", mlv_play_bench_names[mlv_play_bench]);
-    }
-}
-
 static void mlv_play_osd_exact(char *msg, uint32_t msg_len, uint32_t selected)
 {
     if(selected)
@@ -1098,20 +862,52 @@ static uint32_t mlv_play_osd_handle(uint32_t msg)
     return 0;
 }
 
-static uint32_t mlv_play_osd_draw()
+/* The OSD bar is drawn straight into the visible BMP layer. Erasing it and painting it again
+ * every OSD step (~100 ms) showed the video underneath for a moment: fast flicker for as long
+ * as the bar was open (most visible during the 5 s delete countdown). Now the bar is painted
+ * only when its position or content changed, and only the area the new bar does not cover is
+ * erased. Call mlv_play_osd_invalidate() after anything that wipes the BMP layer. */
+static int mlv_play_osd_dirty = 1;
+
+static void mlv_play_osd_invalidate()
+{
+    mlv_play_osd_dirty = 1;
+}
+
+/* erase rectangle a, except the part covered by rectangle b (b may be empty) */
+static void osd_clear_uncovered(int ax, int ay, int aw, int ah, int bx, int by, int bw, int bh)
+{
+    if (aw <= 0 || ah <= 0)
+    {
+        return;
+    }
+    if (bw <= 0 || bh <= 0 || bx >= ax + aw || bx + bw <= ax || by >= ay + ah || by + bh <= ay)
+    {
+        bmp_fill(COLOR_EMPTY, ax, ay, aw, ah);
+        return;
+    }
+    int top = by - ay;
+    if (top > 0) bmp_fill(COLOR_EMPTY, ax, ay, aw, top);
+    int bot = (ay + ah) - (by + bh);
+    if (bot > 0) bmp_fill(COLOR_EMPTY, ax, by + bh, aw, bot);
+    int my0 = MAX(ay, by);
+    int my1 = MIN(ay + ah, by + bh);
+    int left = bx - ax;
+    if (left > 0) bmp_fill(COLOR_EMPTY, ax, my0, left, my1 - my0);
+    int right = (ax + aw) - (bx + bw);
+    if (right > 0) bmp_fill(COLOR_EMPTY, bx + bw, my0, right, my1 - my0);
+}
+
+static uint32_t mlv_play_osd_draw_unlocked()
 {
     uint32_t redraw = 0;
     int border = 6;
     int bar_h = font_med.height + 14;
     int y_top = os.y_max - bar_h - 18;
 
-    /* clear previous bar area */
+    /* area of the bar painted last time (0 width: nothing on screen) */
     static int prev_x = 0, prev_y = 0, prev_w = 0, prev_h = 0;
-    if (prev_w > 0 && prev_h > 0)
-    {
-        bmp_fill(COLOR_EMPTY, prev_x, prev_y, prev_w, prev_h);
-        prev_w = 0;
-    }
+    static uint32_t prev_sig = 0;
 
     /* handle animation */
     switch(mlv_play_osd_state)
@@ -1123,6 +919,11 @@ static uint32_t mlv_play_osd_draw()
         case MLV_PLAY_MENU_HIDDEN:
         case MLV_PLAY_MENU_IDLE:
             mlv_play_osd_y = os.y_max + 2;
+            if (prev_w > 0)
+            {
+                bmp_fill(COLOR_EMPTY, prev_x, prev_y, prev_w, prev_h);
+                prev_w = 0;
+            }
             return 0;
 
         case MLV_PLAY_MENU_FADEIN:
@@ -1139,6 +940,11 @@ static uint32_t mlv_play_osd_draw()
             if (mlv_play_osd_y >= os.y_max + 2)
             {
                 mlv_play_osd_state = MLV_PLAY_MENU_HIDDEN;
+                if (prev_w > 0)
+                {
+                    bmp_fill(COLOR_EMPTY, prev_x, prev_y, prev_w, prev_h);
+                    prev_w = 0;
+                }
                 return 0;
             }
             redraw = 1;
@@ -1173,6 +979,33 @@ static uint32_t mlv_play_osd_draw()
     if (x0 < 4) x0 = 4;
     if (x0 + total_w > 716) total_w = 716 - x0;
     int y0 = mlv_play_osd_y;
+
+    /* content signature: labels (incl. play/pause and delete countdown), selection, confirm state */
+    uint32_t sig = 2166136261u;
+    for (int i = 0; i < count; i++)
+    {
+        for (const char *p = labels[i]; *p; p++)
+        {
+            sig = (sig ^ (uint8_t)*p) * 16777619u;
+        }
+        sig = (sig ^ 0xFF) * 16777619u;
+    }
+    sig = (sig ^ mlv_play_osd_item) * 16777619u;
+    sig = (sig ^ (mlv_play_osd_delete_selected ? 1 : 0)) * 16777619u;
+    sig = (sig ^ (mlv_play_paused ? 1 : 0)) * 16777619u;
+
+    /* nothing changed: leave the bar on screen as it is */
+    if (!mlv_play_osd_dirty && prev_w > 0 && prev_x == x0 && prev_y == y0 &&
+        prev_w == total_w && prev_h == bar_h && prev_sig == sig)
+    {
+        return redraw;
+    }
+
+    /* erase only what the new bar will not paint over (moved or narrower bar) */
+    if (prev_w > 0)
+    {
+        osd_clear_uncovered(prev_x, prev_y, prev_w, prev_h, x0, y0, total_w, bar_h);
+    }
 
     bmp_fill(COLOR_ALMOST_BLACK, x0, y0, total_w, bar_h);
     ui_draw_rect(COLOR_GRAY(40), x0, y0, total_w, bar_h, 1);
@@ -1215,7 +1048,17 @@ static uint32_t mlv_play_osd_draw()
     prev_y = y0;
     prev_w = total_w;
     prev_h = bar_h;
+    prev_sig = sig;
+    mlv_play_osd_dirty = 0;
     return redraw;
+}
+
+/* same lock as the HUD repaint (bmp_idle_copy), so neither restores a stale copy of the other */
+static uint32_t mlv_play_osd_draw()
+{
+    uint32_t ret = 0;
+    BMP_LOCK( ret = mlv_play_osd_draw_unlocked(); )
+    return ret;
 }
 
 static void mlv_play_osd_act(void *handler)
@@ -1261,16 +1104,6 @@ static void mlv_play_osd_step(uint32_t *next_render_time, uint32_t *last_keypres
                 }
                 break;
                 
-#if MLV_PLAY_PERF
-            /* crop-mood perf tests, kept off the OSD line (it has no room) */
-            case MODULE_KEY_RATE:
-                mlv_play_osd_readmode(NULL, 0, 1);
-                break;
-
-            case MODULE_KEY_MENU:
-                mlv_play_osd_bench(NULL, 0, 1);
-                break;
-#else
             case MODULE_KEY_RATE:
                 mlv_play_osd_act(&mlv_play_osd_lut);
                 mlv_play_osd_lut(NULL, 0, 1);
@@ -1281,7 +1114,6 @@ static void mlv_play_osd_step(uint32_t *next_render_time, uint32_t *last_keypres
                 mlv_play_return_to_gallery = 1;
                 mlv_play_stopfile = 1;
                 break;
-#endif
 
             case MODULE_KEY_TRASH:
                 mlv_play_osd_act(&mlv_play_osd_delete);
@@ -1362,6 +1194,7 @@ static void mlv_play_osd_step(uint32_t *next_render_time, uint32_t *last_keypres
                     if (key == MODULE_KEY_INFO)
                     {
                         clrscr();
+                        mlv_play_osd_invalidate();
                         mlv_play_info = MOD(mlv_play_info + 1, 2) ? 2 : 0;
                     }
                 }
@@ -2925,10 +2758,10 @@ static int sp_geometry(int xres, int yres, int ax, int ay, int W, int H, int *ow
     return 1;
 }
 
-/* lines computed per output frame: every 2nd (rows) or every 4th (rows4) line */
+/* lines computed per output frame: every 2nd line (stored in the PRX header) */
 static int sp_vstep()
 {
-    return (mlv_play_read_mode == 2) ? 4 : 2;   /* full / rows / full-u: 2 */
+    return 2;
 }
 
 /* source cell row for computed line j of n */
@@ -3014,10 +2847,8 @@ static void sp_render(frame_buf_t *b)
     uint32_t key = (vbits << 28) ^ (b->blackLevel << 14) ^ b->whiteLevel;
     if (key != sp_lut_key)
     {
-        uint64_t t0 = get_us_clock();
         sp_build_lut(vbits, b->blackLevel, b->whiteLevel);
         sp_lut_key = key;
-        perf_lut_us = MAX((uint32_t)(get_us_clock() - t0), 1);
     }
     int use_lut3d = (sp_lut_ensure(mlv_play_lut) != 0);
     const uint32_t m = sp_idx_mask;
@@ -3215,64 +3046,6 @@ static int sp_render_to_buf(const void *raw_data, int xres, int yres, int cbits,
     return 1;
 }
 
-/* read only the raw rows sp_render will use (uncompressed footage).
- * Runs are aligned to 64 bytes in the (4 KB aligned) destination for DMA.
- * returns bytes read, or -1 if not applicable / failed */
-static int32_t sp_read_rows(FILE *f, int64_t data_pos, uint8_t *dst, uint32_t size,
-                            int xRes, int yRes, int bpp, int ax, int ay, uint32_t *calls)
-{
-    struct vram_info *vr = get_yuv422_vram();
-    if (!vr || !vr->vram)
-    {
-        return -1;
-    }
-    uint32_t rpitch = xRes * bpp / 8;
-    int ow, oh, ox0, oy0;
-    if ((rpitch & 1) || !sp_geometry(xRes & ~1, yRes & ~1, ax, ay, vr->width & ~1, vr->height, &ow, &oh, &ox0, &oy0))
-    {
-        return -1;
-    }
-
-    int nlines = oh / sp_vstep();
-    int srows = (yRes & ~1) / 2;
-    uint32_t run_s = 0, run_e = 0;
-    int have = 0;
-    int32_t total = 0;
-
-    for (int j = 0; j <= nlines; j++)
-    {
-        uint32_t s = 0, e = 0;
-        if (j < nlines)
-        {
-            uint32_t sy = sp_src_row(j, nlines, srows);
-            s = (2 * sy * rpitch) & ~63;
-            e = MIN((2 * sy * rpitch + 2 * rpitch + 64 + 63) & ~63, size);   /* +64: read-ahead word of the last cell */
-            if (s >= e)
-            {
-                continue;
-            }
-            if (have && s <= run_e)
-            {
-                run_e = MAX(run_e, e);
-                continue;
-            }
-        }
-        if (have)
-        {
-            FIO_SeekSkipFile(f, data_pos + run_s, SEEK_SET);
-            if (FIO_ReadFile(f, dst + run_s, run_e - run_s) != (int32_t)(run_e - run_s))
-            {
-                return -1;
-            }
-            total += run_e - run_s;
-            (*calls)++;
-        }
-        run_s = s;
-        run_e = e;
-        have = 1;
-    }
-    return total;
-}
 
 /* small/cached reads through a DMA-capable buffer: avoids fio-ml's
  * per-call fio_malloc + memcpy + "fixme" printf + ASSERT(count <= 8192) for cacheable destinations */
@@ -3394,7 +3167,6 @@ static void prx_setup(const char *mlv_name, uint64_t guid, uint32_t frame_count,
                       int xres, int yres, int bpp, int ax, int ay, int will_super)
 {
     prx_close();
-    snprintf(prx_status, sizeof(prx_status), "-");
 
     struct vram_info *vr = get_yuv422_vram();
     if (!will_super || !vr || !vr->vram || !frame_count || strlen(mlv_name) < 4 || strlen(mlv_name) >= MAX_PATH)
@@ -3457,7 +3229,6 @@ static void prx_setup(const char *mlv_name, uint64_t guid, uint32_t frame_count,
                         prx_next = frame_count;
                         prx_file = f;
                         prx_mode = PRX_PLAY;
-                        snprintf(prx_status, sizeof(prx_status), "play");
                         prx_unlock();
                         return;
                     }
@@ -3497,7 +3268,6 @@ static void prx_setup(const char *mlv_name, uint64_t guid, uint32_t frame_count,
     {
         FIO_SeekSkipFile(prx_file, (int64_t)PRX_FRAMES_OFFSET + (int64_t)resume_frames * want.frame_bytes, SEEK_SET);
         prx_mode = PRX_BUILD;
-        snprintf(prx_status, sizeof(prx_status), "b%d/%d", resume_frames, frame_count);
     }
     else
     {
@@ -3529,7 +3299,6 @@ static void prx_after_render(frame_buf_t *b)
                  (uint32_t)sp_vstep() != prx_hdr.vstep)
         {
             /* frame order broken (skip / seek) or geometry changed: save progress so far and close */
-            snprintf(prx_status, sizeof(prx_status), "abort@%d", prx_next);
             prx_close_locked();
         }
         else
@@ -3543,18 +3312,16 @@ static void prx_after_render(frame_buf_t *b)
             FIO_SeekSkipFile(prx_file, (int64_t)PRX_FRAMES_OFFSET + (int64_t)prx_next * prx_hdr.frame_bytes, SEEK_SET);
             if (FIO_WriteFile(prx_file, prx_wbuf, prx_hdr.frame_bytes) != (int)prx_hdr.frame_bytes)
             {
-                snprintf(prx_status, sizeof(prx_status), "wrerr@%d", prx_next);
                 prx_close_locked();
             }
             else
             {
                 prx_next++;
-                snprintf(prx_status, sizeof(prx_status), "b%d/%d", prx_next, prx_hdr.frame_count);
                 if (prx_next == prx_hdr.frame_count)
                 {
                     prx_hdr.complete = 1;
                     prx_hdr.frames_written = prx_next;
-                    snprintf(prx_status, sizeof(prx_status), prx_write_header_locked() ? "built" : "hdrerr");
+                    prx_write_header_locked();
                     prx_close_locked();
                 }
             }
@@ -3646,7 +3413,6 @@ static int mlv_play_use_exact()
 static int aud_ready = 0;
 static uint32_t aud_sample_rate = 0;
 static uint16_t aud_channels = 0;
-static uint16_t aud_bits = 0;
 static uint32_t aud_bytes_per_sec = 0;
 static uint32_t aud_block_align = 4;
 
@@ -3893,7 +3659,6 @@ static void aud_init_clip(FILE **chunk_files, uint32_t chunk_count, mlv_xref_t *
         aud_xref_count = entry_count;
         aud_sample_rate = wavi.samplingRate;
         aud_channels = wavi.channels;
-        aud_bits = wavi.bitsPerSample;
         aud_block_align = (uint32_t)(wavi.channels * (wavi.bitsPerSample / 8));
         aud_bytes_per_sec = wavi.samplingRate * aud_block_align;
         aud_ready = 1;
@@ -4071,16 +3836,6 @@ static void mlv_play_render_frame(frame_buf_t *buffer)
 
     raw_force_aspect_ratio(binning_skipping_x, binning_skipping_y);
 
-#if MLV_PLAY_PERF
-    /* once per window: measure fixed overhead (LUT build + malloc) with an empty line range */
-    if (!perf_lut_us && !raw_twk_available())
-    {
-        uint64_t t0 = get_us_clock();
-        raw_preview_fast_ex((void*)-1, (void*)-1, 100, 100, mlv_play_quality);
-        perf_lut_us = MAX((uint32_t)(get_us_clock() - t0), 1);
-    }
-#endif
-
     if(raw_twk_available())
     {
         raw_twk_render_ex(buffer->frameData, buffer->xRes, buffer->yRes, buffer->bitDepth, mlv_play_quality, buffer->blackLevel);
@@ -4135,27 +3890,11 @@ static void mlv_play_hud_text(frame_buf_t *buffer, uint32_t *loop)
         (
             bmp_idle_copy(0, 1);
             bmp_draw_to_idle(1);
-#if MLV_PLAY_PERF
-            bmp_fill(COLOR_BG, 0, 0, 720, (5 + AB_PHASES) * font_med.height);
-#else
             bmp_fill(COLOR_BG, 0, 0, 720, 2 * font_med.height);
-#endif
             bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG), 0, 0, buffer->messages.topLeft);
             bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG) | FONT_ALIGN_RIGHT, os.x_max, 0, buffer->messages.topRight);
             bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG), 0, font_med.height, buffer->messages.botLeft);
             bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG) | FONT_ALIGN_RIGHT, os.x_max, font_med.height, buffer->messages.botRight);
-#if MLV_PLAY_PERF
-            bmp_printf(FONT(FONT_MED, COLOR_YELLOW, COLOR_BG), 0, 2 * font_med.height, "%s", perf_line);
-            bmp_printf(FONT(FONT_MED, COLOR_YELLOW, COLOR_BG), 0, 3 * font_med.height, "%s", perf_line2);
-            bmp_printf(FONT(FONT_MED, COLOR_CYAN, COLOR_BG), 0, 4 * font_med.height, "%s", ab_status);
-            for (int i = 0; i < AB_PHASES; i++)
-            {
-                if (ab_result[i][0])
-                {
-                    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG), 0, (5 + i) * font_med.height, "%s", ab_result[i]);
-                }
-            }
-#endif
             bmp_draw_to_idle(0);
             bmp_idle_copy(1, 0);
         )
@@ -4171,18 +3910,6 @@ static void mlv_play_hud_text(frame_buf_t *buffer, uint32_t *loop)
             bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG) | FONT_ALIGN_RIGHT, os.x_max, font_med.height, "   %s", buffer->messages.botRight);
             snprintf(hud_last[3], SCREEN_MSG_LEN, "%s", buffer->messages.botRight);
         }
-#if MLV_PLAY_PERF
-        bmp_printf(FONT(FONT_MED, COLOR_YELLOW, COLOR_BG), 0, 2 * font_med.height, "%s   ", perf_line);
-        bmp_printf(FONT(FONT_MED, COLOR_YELLOW, COLOR_BG), 0, 3 * font_med.height, "%s   ", perf_line2);
-        bmp_printf(FONT(FONT_MED, COLOR_CYAN, COLOR_BG), 0, 4 * font_med.height, "%s   ", ab_status);
-        for (int i = 0; i < AB_PHASES; i++)
-        {
-            if (ab_result[i][0])
-            {
-                bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG), 0, (5 + i) * font_med.height, "%s   ", ab_result[i]);
-            }
-        }
-#endif
     }
     (*loop)++;
 }
@@ -4312,34 +4039,8 @@ static void mlv_play_render_task(uint32_t priv)
             break;
         }
 
-#if MLV_PLAY_PERF
-        if (prx_mode != PRX_BUILD && strcmp(buffer->messages.botLeft, ab_file) != 0)
-        {
-            ab_start(buffer->messages.botLeft);
-        }
-#endif
-
-        {
-            uint64_t t0 = get_us_clock();
-            if (mlv_play_bench != 1 && mlv_play_bench != 3)
-            {
-                mlv_play_render_frame(buffer);
-                prx_after_render(buffer);
-            }
-            uint32_t dt = (uint32_t)(get_us_clock() - t0);
-            perf_acc.render_us += dt;
-            perf_acc.render_frames++;
-            perf_render_max = MAX(perf_render_max, dt);
-            uint64_t now_us = get_us_clock();
-            if (perf_last_frame_us)
-            {
-                perf_gap_max = MAX(perf_gap_max, (uint32_t)(now_us - perf_last_frame_us));
-            }
-            perf_last_frame_us = now_us;
-#if MLV_PLAY_PERF
-            perf_window_tick();
-#endif
-        }
+        mlv_play_render_frame(buffer);
+        prx_after_render(buffer);
         
         /* info text over the video (repaints only what changed, see mlv_play_hud_text) */
         mlv_play_hud_text(buffer, &redraw_loop);
@@ -4410,6 +4111,7 @@ static void mlv_play_clear_screen()
     /* clear anything */
     vram_clear_lv();
     clrscr();
+    mlv_play_osd_invalidate();
     
     /* update OSD */
     msg_queue_post(mlv_play_queue_osd, (uint32_t) 0);
@@ -4763,8 +4465,6 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                     {
                         aud_free_buffers();
                     }
-                    mlv_play_read_mode = 0;
-                    mlv_play_bench = 0;
                 }
                 else if (prx_mode == PRX_PLAY)
                 {
@@ -4827,7 +4527,6 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 
                 buffer->frameSize = frame_size;
                 buffer->allocSize = alloc_size;
-                buffer->filledSize = 0;
                 buffer->frameBuffer = fio_malloc(alloc_size);
                 if (buffer->frameBuffer)
                 {
@@ -4873,72 +4572,11 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             /* skip frame space */
             FIO_SeekSkipFile(in_file, position + sizeof(mlv_vidf_hdr_t) + vidf_block.frameSpace, SEEK_SET);
 
-            /* bench seq: compare back-to-back big reads with the per-frame pattern
-             * (seek + 16 B block header + seek + 32 B VIDF header + seek + big read) */
-            if (mlv_play_bench == 3 && seq_state == 0)
-            {
-                /* bench seq: back-to-back reads with different chunk sizes, ~16 MB each.
-                 * MB/s rising with chunk size => fixed per-call overhead in Canon's driver */
-                seq_state = 1;
-                static const uint32_t sizes[] = { 128 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20 };
-                int64_t p = (position + sizeof(mlv_vidf_hdr_t) + vidf_block.frameSpace) & ~511LL;
-                uint8_t *dst = buffer->frameBufferAligned;
-                uint32_t room = buffer->allocSize > 0x1100 ? buffer->allocSize - 0x1100 : 0;
-                char *out = seq_result;
-                int left = SCREEN_MSG_LEN;
-                int n0 = snprintf(out, left, "seq");
-                out += n0; left -= n0;
-                FIO_SeekSkipFile(in_file, p, SEEK_SET);
-                for (int k = 0; k < (int)COUNT(sizes) && left > 12; k++)
-                {
-                    uint32_t len = MIN(sizes[k], room & ~511);
-                    if (!len)
-                    {
-                        break;
-                    }
-                    uint32_t calls = (16 << 20) / len;
-                    int ok = 1;
-                    uint64_t t0 = get_us_clock();
-                    for (uint32_t i = 0; ok && i < calls; i++)
-                    {
-                        ok = FIO_ReadFile(in_file, dst, len) == (int32_t)len;
-                    }
-                    uint32_t us = (uint32_t)(get_us_clock() - t0);
-                    uint32_t mb10 = (ok && us) ? (uint32_t)((uint64_t)calls * len * 10 / us) : 0;
-                    int w = snprintf(out, left, " %dK:%d.%d", len >> 10, mb10 / 10, mb10 % 10);
-                    out += w; left -= w;
-                    if (!ok)
-                    {
-                        break;
-                    }
-                }
-                buffer->filledSize = 0;   /* contents are no longer this frame */
-                seq_state = 2;
-            }
-
             /* proxy frame instead of raw data? (also plays 0..prx_next-1 prefix when resuming PRX_BUILD) */
-            int bench_skip = (mlv_play_bench == 2) && (buffer->filledSize == frame_size);
-            int was_proxy = buffer->isProxy;
             int prx_hit = 0;
             if ((prx_mode == PRX_PLAY || prx_mode == PRX_BUILD) && !mlv_play_zoom)
             {
-                if (bench_skip && was_proxy)
-                {
-                    prx_hit = 1;
-                }
-                else
-                {
-                    uint64_t t = get_us_clock();
-                    prx_hit = prx_read_frame(buffer, vidf_block.frameNumber);
-                    if (prx_hit)
-                    {
-                        perf_acc.read_us += (uint32_t)(get_us_clock() - t);
-                        perf_acc.read_bytes += prx_hdr.frame_bytes;
-                        perf_acc.read_calls++;
-                        perf_acc.read_frames++;
-                        buffer->filledSize = frame_size;
-                    }
-                }
+                prx_hit = prx_read_frame(buffer, vidf_block.frameNumber);
             }
             buffer->isProxy = prx_hit;
             if (prx_hit)
@@ -5004,66 +4642,29 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
 
             /* finally read the raw data */
             int is_lj92 = (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) ? 1 : 0;
-            bench_skip = bench_skip && !was_proxy;
-            int32_t perf_got = read_size;
-            uint64_t perf_t0 = get_us_clock();
-            if (prx_hit)
+            int32_t got = read_size;
+            if (!prx_hit)
             {
-                /* nothing to read from the MLV */
-            }
-            else if (bench_skip)
-            {
-                /* bench rn: keep the data already in this buffer */
-            }
-            else
-            {
-                int32_t got = -1;
-                int bpp_in = rawi_block.raw_info.bits_per_pixel;
-                int will_super = (mlv_play_quality == MLV_PLAY_QUALITY_SUPER) || (bpp_in != 14 && !raw_twk_available());
-                if (!is_lj92 && will_super && (mlv_play_read_mode == 1 || mlv_play_read_mode == 2))
-                {
-                    got = sp_read_rows(in_file, position + sizeof(mlv_vidf_hdr_t) + vidf_block.frameSpace,
-                                       read_buffer, read_size, rawi_block.xRes, rawi_block.yRes, bpp_in,
-                                       rawc_block.binning_x + rawc_block.skipping_x,
-                                       rawc_block.binning_y + rawc_block.skipping_y,
-                                       &perf_acc.read_calls);
-                }
+                /* frame data in MLV files starts mid-sector (e.g. 64 bytes after a 512 boundary);
+                 * read from the sector boundary instead and point frameData past the extra bytes */
+                int64_t data_pos = position + sizeof(mlv_vidf_hdr_t) + vidf_block.frameSpace;
+                uint32_t delta = (uint32_t)(data_pos & 511);
+                uint32_t len = (delta + read_size + 511) & ~511;
                 buffer->frameData = buffer->frameBufferAligned;
-                if (got >= 0)
+                if (!is_lj92 && len + 0x1000 <= buffer->allocSize)
                 {
-                    perf_acc.read_bytes += got;
+                    FIO_SeekSkipFile(in_file, data_pos - delta, SEEK_SET);
+                    int32_t r = FIO_ReadFile(in_file, read_buffer, len);
+                    got = (r >= (int32_t)(delta + read_size)) ? read_size : r;
+                    buffer->frameData = (uint8_t *)read_buffer + delta;
                 }
                 else
                 {
-                    /* frame data in MLV files starts mid-sector (e.g. 64 bytes after a 512 boundary);
-                     * read from the sector boundary instead and point frameData past the extra bytes */
-                    int64_t data_pos = position + sizeof(mlv_vidf_hdr_t) + vidf_block.frameSpace;
-                    uint32_t delta = (uint32_t)(data_pos & 511);
-                    uint32_t len = (delta + read_size + 511) & ~511;
-                    if (!is_lj92 && mlv_play_read_mode != 3 && len + 0x1000 <= buffer->allocSize)
-                    {
-                        FIO_SeekSkipFile(in_file, data_pos - delta, SEEK_SET);
-                        int32_t r = FIO_ReadFile(in_file, read_buffer, len);
-                        perf_got = (r >= (int32_t)(delta + read_size)) ? read_size : r;
-                        buffer->frameData = (uint8_t *)read_buffer + delta;
-                        perf_acc.read_bytes += len;
-                    }
-                    else
-                    {
-                        FIO_SeekSkipFile(in_file, data_pos, SEEK_SET);
-                        perf_got = FIO_ReadFile(in_file, read_buffer, read_size);
-                        perf_acc.read_bytes += read_size;
-                    }
-                    perf_acc.read_calls++;
+                    FIO_SeekSkipFile(in_file, data_pos, SEEK_SET);
+                    got = FIO_ReadFile(in_file, read_buffer, read_size);
                 }
-                buffer->filledSize = frame_size;
             }
-            if (!prx_hit)
-            {
-                perf_acc.read_us += (uint32_t)(get_us_clock() - perf_t0);
-                perf_acc.read_frames++;
-            }
-            if(perf_got != (int32_t)read_size)
+            if(got != (int32_t)read_size)
             {
                 bmp_printf(FONT_MED, 30, 190, "File ends prematurely during VIDF raw data");
                 beep();
@@ -5086,18 +4687,12 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             if((main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) && !prx_hit)
             {
                 int output_bpp = (raw_twk_available() && mlv_play_quality != MLV_PLAY_QUALITY_SUPER) ? 16 : 14;
-                int r = 0;
-                if (!bench_skip)
-                {
-                    buffer->frameData = buffer->frameBufferAligned;
-                    uint64_t perf_t1 = get_us_clock();
-                    r = lossless_decompress_raw(
-                        mlv_play_decomp_suite, buffer->frameBufferAligned,
-                        rawi_block.xRes, rawi_block.yRes, 
-                        output_bpp
-                    );
-                    perf_acc.dec_us += (uint32_t)(get_us_clock() - perf_t1);
-                }
+                buffer->frameData = buffer->frameBufferAligned;
+                int r = lossless_decompress_raw(
+                    mlv_play_decomp_suite, buffer->frameBufferAligned,
+                    rawi_block.xRes, rawi_block.yRes,
+                    output_bpp
+                );
 
                 if (r == -1)
                 {
@@ -6653,6 +6248,7 @@ static int mlv_gallery_run(int initial_sel)
     }
     mlv_play_flush_queue(mlv_play_queue_osd);
     clrscr();
+    mlv_play_osd_invalidate();
     vram_clear_lv();
 
     int sel = COERCE(initial_sel, 0, (int)mlv_playlist_entries - 1);
