@@ -1,9 +1,31 @@
 # Changelog
 
+## v0.6.0
+**New**
+- **MJPEG MOV (`1x3`, 5.7K 2270p, 24p):** Crop Mor3 submenu → **MJPEG MOV**. REC then records a `.MOV` in `DCIM` instead of a RAW MLV: `960×2256` with 6:1 pixel aspect (`5760×2256` desqueezed), 4:2:2, about 60 Mbit/s, with 48 kHz stereo sound (Canon sound recording must be on). Needs **RAW video ON** (it borrows its memory) and the camera LCD, not HDMI. OFF by default.
+- **`5.7K 2270p` (`1x3`, `1920×2268` → `5760×2268`, 24p only):** taller 1x3 readout with its own sensor timing (from Danne's 5D3 `crop_rec` 1x3 preset). In 24p it takes the place of 5.7K (3:1 Max) in the preset list; 25p/30p keep 5.7K (3:1 Max).
+- **Shutter fix** (on by default) keeps Canon's shutter speed in 2270p and 3x3.
+- **LiveView LUT (`lv_lut.mo`):** shows a look made from your own `.cube` files (`ML/LUTS/`) in LiveView. It is an approximation (tone curve + saturation, no hue shifts). RAW is never changed, but the look **is** recorded in MJPEG MOV. OFF by default; no LUTs included.
+- **EOS-M: `mlv_lite.mo` with LJ92 Huffman** joins `mlv_play` in the EOS-M package. It goes on top of Bilal's Crop mood (2023Aug19); his `crop_rec` stays. In four 1x3 test clips (12-bit lossless, ISO 400) the frames were 24–41% smaller than the same frames would be with Canon's table; the saving depends on the scene. The table also follows the picture while recording. Focus pixels are not removed in camera.
+- **LJ92 Huffman is now `Dynamic` by default** (5D3 and EOS-M). If you never changed this setting, you get Dynamic after the update; choose **Canon** for the old behaviour.
+- **`mlv_play`** lists and plays the MJPEG MOV clips, with sound. Playback is below 24 fps (frames are skipped, sound stays in sync).
+
+**Fixed**
+- **1:1 crop framing:** all 1:1 presets are now centred horizontally (within ~30 px). Before, 1280p/1080p/816p sat about 1100 px to the left.
+- **1x3 framing:** recording and preview centred better in 24p, and the preview now shows the recorded rows.
+- **2.3K / 3.1K / 3.5K:** vertical stripe noise in the centred window roughly halved (Canon's column correction now matches the window).
+- **3x3:** orange right edge gone.
+- **60p → 24p:** LiveView no longer stays black after switching from 720p back to 1080p.
+- **REC right after a preset or frame rate change** now waits until LiveView is ready, instead of `Raw detect error` or an empty clip.
+- **Cleaner mode changes:** no more wrong colours, stale image or white bands when switching between 1:1, 1x3 and Canon frame rates; no pink line at the bottom of the 1x3 preview.
+
+**Removed**
+- **5.4K (2040p):** a saved 5.4K setting opens as 5.7K 2270p (24p) or 5.7K (25p/30p).
+
 ## v0.5.0
 - **2.3K / 3.1K / 3.5K full-width preview:** LiveView now shows the recorded width (two Eeko passes per frame, 30 fps) instead of the centre 1920 px (2.3K/3.1K ~99%, 3.5K ~93% of the width), on 1.1.3 and 1.2.3. The preview stays live and untorn while recording, and comes back after recording. Canon's bottom info bar is hidden in all 1:1 crop presets. The letterbox bars stay in place while a Canon dialog (e.g. ISO) is open.
 - **Hi-res stop handshake:** after a recording in 2.3K/3.1K/3.5K, `mlv_lite` waits for `crop_rec` to finish the preview pass before pausing LiveView. Fixes `Err 70` when stopping (or when the card fills up) in these presets.
-- **LJ92 Huffman: Dynamic (experimental):** new third choice next to Canon / Optimized. The table is measured from the picture at record start and re-measured every 8 frames, then switched between frames. Works for 8–14-bit. Measured on 5D3: about −5% vs Optimized on a moving 12-bit clip, −14% vs Canon at 14-bit ISO 100, −18% vs Optimized at 11-bit ISO 100. 14-bit can now be smaller too. Canon's table is still restored after every recording.
+- **LJ92 Huffman: Dynamic (experimental):** new third choice next to Canon / Optimized. The table is measured from the picture at record start and re-measured about every 8 frames, then switched between frames. Works for 8–14-bit. Measured on 5D3: about −5% vs Optimized on a moving 12-bit clip, −14% vs Canon at 14-bit ISO 100, −18% vs Optimized at 11-bit ISO 100. 14-bit can now be smaller too. Canon's table is still restored after every recording.
 - **LJ92 Huffman setting is now saved** (before, it went back to Canon after every restart). The table status moved to the bottom help line.
 - **1x3 + PAL 25p freeze fixed:** 1x3 presets with Canon 1080p25 froze the camera (red LED, battery pull). 24p/30p were not affected.
 - **FPS override off in 3x3 / 5.4K:** turning FPS override off could freeze LiveView in the 3x3 presets and 5.4K 2040p; the preset's own frame timing is now put back.

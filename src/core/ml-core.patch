@@ -1,0 +1,72 @@
+diff --git a/src/gui-common.c b/src/gui-common.c
+index 790bf67..eef3815 100644
+--- a/src/gui-common.c
++++ b/src/gui-common.c
+@@ -11,6 +11,7 @@
+ #include <lens.h>
+ #include <config.h>
+ #include <lvinfo.h>
++#include <raw.h>
+ 
+ #if defined(FEATURE_AF_PATTERNS)
+ #include <af_patterns.h>
+@@ -102,7 +103,10 @@ int handle_other_events(struct event * event)
+ #ifdef CONFIG_LVAPP_HACK
+ 
+     unsigned short int lv_refreshing = lv && event->type == 2 && event->param == GMT_LOCAL_DIALOG_REFRESH_LV;
+-    unsigned short int should_hide = lv_disp_mode == 0 && get_global_draw_setting() && liveview_display_idle() && lv_dispsize == 1;
++    /* Crop Mor3 (2026-12-01): the 1:1 crop presets record in x5 -> hide Canon's bottom bar there too
++     * (crop_rec publishes its active preset as raw_capture_info.reserved = 0x5D30 | mode; stock x5/x10 focus zoom unchanged) */
++    unsigned short int cm_x5 = lv_dispsize == 5 && (raw_capture_info.reserved & 0xFFF0u) == 0x5D30u && (raw_capture_info.reserved & 0x0Fu);
++    unsigned short int should_hide = lv_disp_mode == 0 && get_global_draw_setting() && liveview_display_idle() && (lv_dispsize == 1 || cm_x5);
+     
+     if(lv_refreshing)
+     {
+diff --git a/src/raw.c b/src/raw.c
+index 8021c30..5be2873 100644
+--- a/src/raw.c
++++ b/src/raw.c
+@@ -234,6 +234,15 @@ static int (*dual_iso_get_dr_improvement)() = MODULE_FUNCTION(dual_iso_get_dr_im
+ static int lv_raw_type = PREFERRED_RAW_TYPE;
+ static int lv_raw_gain = 0;
+ 
++/* tap used while a digital gain is active (default DEFCORRE 0x12); a module may pick another Canon
++ * selector value (EOS M research: SAFARI 0x23). Read every vsync, 0 = 0x12. */
++int raw_lv_gain_tap = 0x12;
++/* raw slurp geometry while a digital gain is active (0 = pitch x height); set by mlv_lite so that the EDMAC
++ * transfer is a multiple of 256 bytes (EOS M 1280p/1x3: tap 0x12 leaves the last partial 256-byte burst in the
++ * pipeline until the next frame -> channel still running at vsync -> every 2nd frame lost). Contiguous xb x yb. */
++int raw_lv_slurp_xb = 0;
++int raw_lv_slurp_yb = 0;
++
+ /** 
+  * White level
+  * 
+@@ -1920,7 +1929,7 @@ void FAST raw_lv_vsync()
+         {
+             /* optional - adjust digital gain */
+             /* fixme: hardcoded for 5D3 */
+-            EngDrvOut(RAW_TYPE_REGISTER, 0x12);
++            EngDrvOut(RAW_TYPE_REGISTER, raw_lv_gain_tap ? raw_lv_gain_tap : 0x12);
+             EngDrvOut(SHAD_GAIN_REGISTER, lv_raw_gain);
+         }
+ 
+@@ -1930,9 +1939,16 @@ void FAST raw_lv_vsync()
+         if (ok)
+         {
+             int pitch = width * raw_info.bits_per_pixel / 8;
+-            if (raw_lv_buffer_size >= pitch * height)
++            int xb = pitch, yb = height;
++            if (lv_raw_gain && raw_lv_slurp_xb > 0 && raw_lv_slurp_yb > 0 &&
++                raw_lv_slurp_xb * raw_lv_slurp_yb <= pitch * height)
++            {
++                xb = raw_lv_slurp_xb;
++                yb = raw_lv_slurp_yb;
++            }
++            if (raw_lv_buffer_size >= xb * yb)
+             {
+-                edmac_raw_slurp(CACHEABLE(buf), pitch, height);
++                edmac_raw_slurp(CACHEABLE(buf), xb, yb);
+             }
+         }
+     }

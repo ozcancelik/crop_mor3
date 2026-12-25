@@ -38,8 +38,8 @@
       presets: [
         { name: '3.4K (16:9)', tag: '3.4K', ar: '16:9' },
         { name: '4.5K (2.35:1)', tag: '4.5K', ar: '2.35:1' },
-        { name: '5.4K (2040p)', tag: '5.4K', ar: '2.66:1' },
         { name: '5.7K (3:1 Max)', tag: '5.7K', ar: '3:1' },
+        { name: '5.7K 2270p', tag: '2270p', ar: '2.54:1' },
       ],
     },
     {
@@ -52,9 +52,9 @@
     },
   ];
   const TALL = {
-    24: { h: [1920, 1920, 2040, 1920], w: [1136, 1504, 1808, 1920] },
-    25: { h: [1728, 1728, 1768, 1728], w: [1024, 1360, 1568, 1920] },
-    30: { h: [1536, 1536, 1536, 1536], w: [912, 1200, 1360, 1920] },
+    24: { h: [1920, 1920, 1920, 2268], w: [1136, 1504, 1920, 1920] },
+    25: { h: [1728, 1728, 1728, 1728], w: [1024, 1360, 1920, 1920] },
+    30: { h: [1536, 1536, 1536, 1536], w: [912, 1200, 1920, 1920] },
   };
   const FPS_REAL = { 24: 23.976, 25: 25, 30: 29.97 };
   /* the sample photo: Canon 5D Mark III CR2, 62 mm, f/2.8, 1/200 s, ISO 1250 */
@@ -75,7 +75,7 @@
     },
     {
       title: '1x3 anamorphic · full width, up to 5.7K',
-      body: 'Every line in a band across the sensor, 3 horizontal photosites per pixel. Stretch ×3 in post: up to 5760×1920 or 5424×2040. WYSIWYG.',
+      body: 'Every line in a band across the sensor, 3 horizontal photosites per pixel. Stretch ×3 in post: up to 5760×2268 (2270p, 24p). WYSIWYG.',
       good: 'Full horizontal field of view in scope and anamorphic ratios.',
       watch: 'Desqueeze ×3 in post. RAWC metadata does it automatically.',
     },
@@ -90,7 +90,7 @@
   /* ---------- state ---------- */
   const state = {
     family: 2,
-    preset: [0, 0, 3, 0],
+    preset: [0, 0, 2, 0],
     fps: 24,
     override: false,
     bits: 14,
@@ -778,17 +778,16 @@
     if (state.rec || state.family === 0) return;
     const n = FAMILIES[state.family].presets.length;
     let p = (state.preset[state.family] + d + n) % n;
-    if (state.family === 2 && p === 2 && state.fps !== 24) {
-      p = (p + (d >= 0 ? 1 : -1) + n) % n;
-    }
+    if (anamHidden(state.family, p)) p = (p + (d >= 0 ? 1 : -1) + n) % n;
     state.preset[state.family] = p;
     if (fromCamera) state.steps.framing = true;
     afterChange();
   }
+  // like the camera: 24p lists 2270p instead of 5.7K (3:1 Max); 25p/30p list 5.7K (3:1 Max)
+  function anamHidden(f, p) { return f === 2 && (state.fps === 24 ? p === 2 : p === 3); }
   function afterChange() {
-    if (state.family === 2 && state.preset[2] === 2 && state.fps !== 24) {
-      state.preset[2] = 3;
-    }
+    if (state.preset[2] === 2 && state.fps === 24) state.preset[2] = 3;
+    if (state.preset[2] === 3 && state.fps !== 24) state.preset[2] = 2;
     syncPanel();
     renderCapture();
     if (!state.menu) setViewTarget(true);
@@ -843,12 +842,9 @@
     if (f !== 0) {
       segButtons($('seg-preset'), FAMILIES[f].presets.map((p) => p.name), (i) => i === state.preset[f], (i) => {
         if (state.rec) { toast('Stop recording before changing modes.'); return; }
-        if (f === 2 && i === 2 && state.fps !== 24) {
-          state.fps = 24;
-          toast('5.4K (2040p) requires 24p · switched Canon FPS to 24p');
-        }
         state.preset[f] = i; afterChange();
       });
+      [...$('seg-preset').children].forEach((b, i) => { b.hidden = anamHidden(f, i); });
     }
     segButtons($('seg-fps'), ['24p', '25p', '30p'], (i) => [24, 25, 30][i] === state.fps, (i) => {
       if (state.rec) { toast('Stop recording first.'); return; }

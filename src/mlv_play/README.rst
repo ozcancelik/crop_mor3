@@ -8,7 +8,8 @@ or select a clip for playback in the file_man module.
 Crop Mor3 build: 3x2 gallery with thumbnails and clip details,
 .PRX proxies for real-time playback with sound, superpixel
 renderer (10/12/14-bit, LJ92), LUTs and .cube files (ML/LUTS),
-automatic Bayer phase and 1x3 desqueeze.
+automatic Bayer phase and 1x3 desqueeze. Also plays the
+MJPEG MOV clips of Crop Mor3 (with sound).
 
 * "all": play every video frame
 * "exact": drop video frames to match recorded FPS

@@ -98,7 +98,7 @@ static CONFIG_INT("play.quality", mlv_play_quality, 2); /* 0: stock color, 1: st
 #define MLV_PLAY_QUALITY_SUPER 2
 #define MLV_PLAY_QUALITY_COUNT 3
 static CONFIG_INT("play.exact_fps", mlv_play_exact_fps, 0);
-static CONFIG_INT("play.lut", mlv_play_lut, 0); /* 0: Orig (bypass), 1..5: presets, 6+: ML/LUTS/*.cube */
+static CONFIG_INT("play.lut", mlv_play_lut, 0); /* 0: Orig (bypass), 1..5: presets, 6+: .cube files in ML/LUTS */
 static CONFIG_INT("play.audio", mlv_play_audio, 5); /* 0: Mute, 1..5: ASIF hardware volume (2..10), 6: +6dB, 7: +12dB */
 static volatile uint32_t mlv_play_lut_dirty = 0;
 
@@ -119,6 +119,7 @@ static void aud_stop(void);
 static void aud_free_buffers(void);
 static void aud_set_volume(int vol);
 static int32_t mlv_play_read_small(FILE *f, void *dst, uint32_t size);
+static uint32_t mov_be32(const uint8_t *p);
 
 static int mlv_play_zoom = 0;
 static int mlv_play_zoom_x_pct = 0;
@@ -145,7 +146,6 @@ static volatile uint32_t mlv_play_osd_item = 2;
 static volatile uint32_t mlv_play_paused = 0;
 static uint32_t mlv_play_info = 1;
 static uint32_t mlv_play_timer_stop = 1;
-static uint32_t mlv_play_frames_skipped = 0;
 
 /* this structure is used to build the mlv_xref_t table */
 typedef struct 
@@ -193,6 +193,8 @@ typedef struct
     uint32_t frameIndex;   /* VIDF frameNumber */
     uint32_t totalFrames;  /* total frames in clip for progress bar */
     uint32_t isProxy;      /* frameBufferAligned holds a PRX frame, not raw data */
+    uint32_t isMjpeg;      /* frameData holds a JPEG of a Crop Mor3 MOV (dataSize bytes) */
+    uint32_t dataSize;
 } frame_buf_t;
 
 static uint32_t sp_auto = 0;          /* 1 if super was forced because stock can't render the format */
@@ -400,8 +402,8 @@ static int mlv_play_delete_work(char *filename)
                 break;
 
             case 3:
-                /* try to delete unified .PRX sidecar (holds THM + IDX + Proxy) */
-                strcpy(current_ext, "PRX");
+                /* try to delete unified .PRX sidecar (holds THM + IDX + Proxy); MOV: .PRM (thumbnail) */
+                strcpy(current_ext, (streq(main_ext, "MOV") || streq(main_ext, "mov")) ? "PRM" : "PRX");
                 break;
                 
             case 4:
@@ -1925,7 +1927,7 @@ static void check_dup_frame(frame_buf_t *buffer)
 /* ---- superpixel renderer + optional 16x16x16 3D LUT (crop-mood) ----
  * One RGGB 2x2 cell -> one RGB sample -> 1D log/WB LUT (3 KB, fits 8 KB D-cache).
  * Default 'Orig' (0) bypasses 3D LUT completely for maximum playback speed.
- * Presets (Rec709, Kodak, Warm, Teal, B&W) and user ML/LUTS/*.cube files use
+ * Presets (Rec709, Kodak, Warm, Teal, B&W) and user .cube files in ML/LUTS use
  * a 16x16x16 YUV 3D LUT with integer tetrahedral interpolation. */
 
 /* 11-bit index (2048 levels of the raw range, was 10-bit); R and B share one curve (WB 2,1,2),
@@ -3406,7 +3408,7 @@ static int mlv_play_use_exact()
  * During .PRX realtime playback, streams AUDF PCM blocks directly from the open MLV
  * chunk handles through a 64 KB lock-free ring buffer + 2x 8 KB DMA ping-pong buffers
  * to Canon's ASIF hardware DAC. Completely inactive during raw/PRX_BUILD playback. */
-#define AUD_RING_SIZE  65536   /* power of 2 (~340 ms at 48 kHz stereo 16-bit) */
+#define AUD_RING_SIZE  262144  /* power of 2 (~1.4 s at 48 kHz stereo 16-bit): MOV decoding holds the reader off for ~100 ms at a time */
 #define AUD_RING_MASK  (AUD_RING_SIZE - 1)
 #define AUD_DMA_CHUNK  8192    /* ~42.6 ms per DMA half-buffer */
 
@@ -3425,6 +3427,11 @@ static uint32_t aud_xref_idx = 0;
 static int64_t  aud_blk_pcm_pos = 0;
 static uint32_t aud_blk_pcm_rem = 0;
 static uint32_t aud_blk_file_num = 0;
+/* MJPEG MOV audio: chunk table of the moov (mjpeg_mov.h); NULL for MLV */
+static const uint8_t *aud_mov_stsc = NULL;
+static const uint8_t *aud_mov_stco = NULL;
+static int aud_mov_co64 = 0;
+static uint32_t aud_mov_runs = 0, aud_mov_chunks = 0, aud_mov_chunk = 0, aud_mov_run = 0;
 
 /* Lock-free single-producer (reader task) / single-consumer (ASIF DMA CBR) ring */
 static uint8_t *aud_ring = NULL;
@@ -3611,6 +3618,9 @@ static void aud_close(void)
     aud_xref_idx = 0;
     aud_blk_pcm_rem = 0;
     aud_eof = 0;
+    aud_mov_stco = NULL;
+    aud_mov_stsc = NULL;
+    aud_mov_chunks = 0;
 }
 
 /* Scan xrefs once before playback to find WAVI (regardless of timestamp sort order) and AUDF count. */
@@ -3668,6 +3678,29 @@ static void aud_init_clip(FILE **chunk_files, uint32_t chunk_count, mlv_xref_t *
 /* Advance to the next AUDF block in xrefs[]; returns 1 if a block with PCM data is ready. */
 static int aud_next_block(void)
 {
+    if (aud_mov_stco)
+    {
+        /* MOV: chunk i has the samples of the last stsc run whose first chunk (1-based) is <= i + 1 */
+        while (aud_mov_chunk < aud_mov_chunks)
+        {
+            uint32_t c = aud_mov_chunk++;
+            while (aud_mov_run + 1 < aud_mov_runs && c + 1 >= mov_be32(aud_mov_stsc + 12 * (aud_mov_run + 1)))
+            {
+                aud_mov_run++;
+            }
+            uint32_t samples = mov_be32(aud_mov_stsc + 12 * aud_mov_run + 4);
+            int64_t off = aud_mov_co64 ?
+                (int64_t)(((uint64_t)mov_be32(aud_mov_stco + 8 * c) << 32) | mov_be32(aud_mov_stco + 8 * c + 4)) :
+                (int64_t)mov_be32(aud_mov_stco + 4 * c);
+            if (!samples) continue;
+            aud_blk_file_num = 0;
+            aud_blk_pcm_pos = off;
+            aud_blk_pcm_rem = samples * aud_block_align;
+            return 1;
+        }
+        aud_eof = 1;
+        return 0;
+    }
     while (aud_xref_idx < aud_xref_count)
     {
         uint32_t i = aud_xref_idx++;
@@ -3706,7 +3739,7 @@ static void aud_pump(void)
         return;
     }
 
-    uint32_t budget = MIN(free_sp, (uint32_t)24576);
+    uint32_t budget = MIN(free_sp, aud_mov_stco ? (uint32_t)98304 : (uint32_t)24576);
     while (budget > 0 && !aud_eof)
     {
         if (aud_blk_pcm_rem == 0)
@@ -3749,6 +3782,8 @@ static void aud_start_at_frame(uint32_t frame_idx, uint32_t fps_nom, uint32_t fp
     skip = (skip / align) * align;
 
     aud_xref_idx = 0;
+    aud_mov_chunk = 0;
+    aud_mov_run = 0;
     aud_blk_pcm_rem = 0;
     aud_ring_rd = 0;
     aud_ring_wr = 0;
@@ -3807,10 +3842,16 @@ static void aud_start_at_frame(uint32_t frame_idx, uint32_t fps_nom, uint32_t fp
 
 static int binning_skipping_y = 0;
 static int binning_skipping_x = 0;
+static void mov_render(frame_buf_t *b);
 
 static void mlv_play_render_frame(frame_buf_t *buffer)
 {
     sp_rendered_ok = 0;
+    if (buffer->isMjpeg)
+    {
+        mov_render(buffer);
+        return;
+    }
     if (buffer->isProxy)
     {
         prx_blit(buffer);
@@ -4165,8 +4206,10 @@ static void mlv_play_start_fps_timer(uint32_t fps_nom, uint32_t fps_denom)
     {
         case 2:
             mlv_play_frame_dividers[1]++;
+            /* fall through */
         case 1:
             mlv_play_frame_dividers[0]++;
+            /* fall through */
         default:
             break;
     }
@@ -4177,7 +4220,6 @@ static void mlv_play_start_fps_timer(uint32_t fps_nom, uint32_t fps_denom)
     /* reset counters */
     mlv_play_frame_div_pos = 0;
     mlv_play_timer_stop = 0;
-    mlv_play_frames_skipped = 0;
     
     /* and finally start timer in 1 ms (safer than 1 us against wraparound) */
     SetHPTimerAfterNow(1000, &mlv_play_fps_tick, &mlv_play_fps_tick, NULL);
@@ -4289,7 +4331,6 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                     uint32_t temp = 0;
                     msg_queue_receive(mlv_play_queue_fps, &temp, 50);
 
-                    mlv_play_frames_skipped++;
                     block_xref_pos++;
                     continue;
                 }
@@ -4579,6 +4620,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 prx_hit = prx_read_frame(buffer, vidf_block.frameNumber);
             }
             buffer->isProxy = prx_hit;
+            buffer->isMjpeg = 0;
             if (prx_hit)
             {
                 buffer->frameData = buffer->frameBufferAligned;
@@ -4987,7 +5029,6 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
                     FIO_SeekSkipFile(chunk_files[chunk_num], next, SEEK_SET);
                 }
 
-                mlv_play_frames_skipped++;
                 i++;
                 continue;
             }
@@ -5103,6 +5144,7 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
         buffer->valueBits = 14;
         buffer->frameData = buffer->frameBufferAligned;
         buffer->isProxy = 0;
+        buffer->isMjpeg = 0;
         buffer->blackLevel = raw_info.black_level;
         buffer->whiteLevel = raw_info.white_level;
         
@@ -5140,11 +5182,19 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
     }
 }
 
+static int mov_is_mov_path(const char *path);
+static int mov_name_ok(const char *name);
+static void mlv_play_mov(char *filename, FILE **chunk_files, uint32_t chunk_count);
+
 static void mlv_play(char *filename, FILE **chunk_files, uint32_t chunk_count)
 {
     mlv_play_stopfile = 0;
     
-    if(mlv_play_is_mlv(chunk_files[0]))
+    if (mov_is_mov_path(filename))
+    {
+        mlv_play_mov(filename, chunk_files, chunk_count);
+    }
+    else if(mlv_play_is_mlv(chunk_files[0]))
     {
         mlv_play_mlv(filename, chunk_files, chunk_count);
     }
@@ -5187,7 +5237,7 @@ static void mlv_playlist_build_path(char *directory)
         {
             char *suffix = &file.name[strlen(file.name) - 3];
             
-            if(!strcmp("RAW", suffix) || !strcmp("MLV", suffix))
+            if(!strcmp("RAW", suffix) || !strcmp("MLV", suffix) || mov_name_ok(file.name))
             {
                 playlist_entry_t *entry = malloc(sizeof(playlist_entry_t));
                 
@@ -5429,6 +5479,8 @@ typedef struct
     uint8_t  reserved[480];  /* pad header to 512 bytes */
 } mlv_thm_hdr_t;
 
+#include "mjpeg_mov.h"
+
 static void gal_make_thm_path(const char *mlv_path, char *out, size_t out_len)
 {
     strncpy(out, mlv_path, out_len - 1);
@@ -5436,7 +5488,7 @@ static void gal_make_thm_path(const char *mlv_path, char *out, size_t out_len)
     size_t n = strlen(out);
     if (n >= 4)
     {
-        strcpy(out + n - 3, "PRX");
+        strcpy(out + n - 3, mov_is_mov_path(out) ? "PRM" : "PRX");
     }
 }
 
@@ -5959,6 +6011,10 @@ static void gal_read_detail(const playlist_entry_t *e, const mlv_thm_hdr_t *thm,
     }
 
     const char *ext = e->fullPath + strlen(e->fullPath) - 3;
+    if (mov_is_mov_path(e->fullPath))
+    {
+        return;
+    }
     if (!streq(ext, "MLV") && !streq(ext, "mlv"))
     {
         d->isRaw = 1;
@@ -6332,7 +6388,12 @@ static int mlv_gallery_run(int initial_sel)
                 if (!ok)
                 {
                     const char *ext = path + strlen(path) - 3;
-                    if (streq(ext, "MLV") || streq(ext, "mlv"))
+                    if (mov_is_mov_path(path))
+                    {
+                        ok = mov_thm_build(path, fsz, &page_hdr[s], thm_buf, GAL_TW, GAL_TH);
+                        if (ok) gal_save_thm(path, &page_hdr[s], thm_buf);
+                    }
+                    else if (streq(ext, "MLV") || streq(ext, "mlv"))
                     {
                         ok = gal_build_thm_mlv(path, fsz, &page_hdr[s], thm_buf);
                     }
@@ -6375,7 +6436,12 @@ static int mlv_gallery_run(int initial_sel)
                     if (!ok)
                     {
                         const char *ext = path + strlen(path) - 3;
-                        if (streq(ext, "MLV") || streq(ext, "mlv"))
+                        if (mov_is_mov_path(path))
+                        {
+                            ok = mov_thm_build(path, fsz, &page_hdr[s], thm_buf, GAL_TW, GAL_TH);
+                            if (ok) gal_save_thm(path, &page_hdr[s], thm_buf);
+                        }
+                        else if (streq(ext, "MLV") || streq(ext, "mlv"))
                             ok = gal_build_thm_mlv(path, fsz, &page_hdr[s], thm_buf);
                         else
                             ok = gal_build_thm_raw(path, fsz, &page_hdr[s], thm_buf);
@@ -6708,7 +6774,20 @@ FILETYPE_HANDLER(mlv_play_filehandler)
                 return 0;
             }
             
-            if(mlv_play_is_mlv(f))
+            if (mov_is_mov_path(filename))
+            {
+                mov_index_t m;
+                if (mov_name_ok(filename) && mov_load_index(f, &m))
+                {
+                    snprintf(data, 64, "MJPEG %dx%d, %d frames%s", (int)((uint64_t)m.w * m.sar_n / m.sar_d), m.h, m.count, m.a_chunks ? ", sound" : "");
+                    mov_free_index(&m);
+                }
+                else
+                {
+                    strcpy(data, "Not a Crop Mor3 MJPEG MOV");
+                }
+            }
+            else if(mlv_play_is_mlv(f))
             {
                 strcpy(data, "A MLV v2.0 Video");
             }
@@ -6720,11 +6799,17 @@ FILETYPE_HANDLER(mlv_play_filehandler)
             {
                 strcpy(data, "Invalid RAW video format");
             }
+            FIO_CloseFile(f);
             return 1;
         }
         
         case FILEMAN_CMD_VIEW_OUTSIDE_MENU:
         {
+            if (mov_is_mov_path(filename) && !mov_name_ok(filename))
+            {
+                NotifyBox(2000, "Only Crop Mor3 MJPEG MOVs");
+                return 1;
+            }
             mlv_play_file(filename);
             return 1;
         }
@@ -6843,6 +6928,7 @@ static unsigned int mlv_play_init()
     
     fileman_register_type("RAW", "RAW Video", mlv_play_filehandler);
     fileman_register_type("MLV", "MLV Video", mlv_play_filehandler);
+    fileman_register_type("MOV", "MJPEG Video", mlv_play_filehandler);
     
     mlv_play_sem = create_named_semaphore("mlv_play_running", 1);
     prx_sem = create_named_semaphore("mlv_play_prx", 1);

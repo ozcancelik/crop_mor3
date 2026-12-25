@@ -44,6 +44,7 @@
 
 #define __MLV_LITE_C__
 
+/* CM_SS18_CAP (2264) lives in crop_rec.c; 2270p bars are fixed (95/99) */
 #include <module.h>
 #include <dryos.h>
 #include <property.h>
@@ -261,6 +262,13 @@ static int default_width_x5 = 0;
 static int default_height_x5 = 0;
 static int default_height_720p = 0;
 
+static int cm_get_shared_mode(void);
+static volatile int cm_mjpeg_owns_rec;
+static volatile int cm_mjpeg_running;   /* crop_rec sends 2 while the MJPEG path runs, 3 while frames are written */
+static volatile int cm_mjpeg_clip;      /* 3: clip time shown in the top bar */
+static volatile int cm_mjpeg_clip_redraw;
+static volatile uint32_t cm_mjpeg_start_ms;   /* MJPEG clip start (top bar time, like RAW) */
+
 static int raw_digital_gain_ok()
 {
     if (output_format > OUTPUT_14BIT_LOSSLESS)
@@ -271,7 +279,11 @@ static int raw_digital_gain_ok()
         int default_width  = (lv_dispsize > 1) ? default_width_x5 : default_width_1080p;
         int default_height = (lv_dispsize > 1) ? default_height_x5 : video_mode_fps <= 30 ? default_height_1080p : default_height_720p;
 
-        if (raw_info.width > default_width || raw_info.height > default_height)
+        /* crop_rec 3x3 presets (shared modes 10..12) are taller than stock 720p, but crop_rec keeps
+         * prepro/HIV/DEFCORRE at the same height as the raw readout, so digital gain works there */
+        int cm_m = cm_get_shared_mode();
+        int hfps_tall = (cm_m >= 10 && cm_m <= 12);
+        if (!hfps_tall && (raw_info.width > default_width || raw_info.height > default_height))
         {
             return 0;
         }
@@ -719,7 +731,7 @@ static void cm_update_x5_bars(void)
                     (MEM(LV_STATE_5D3 + 0x10) >> 16) != 10 && crop_rec_cropmarks());
     int in_x1_anam = (lv_dispsize == 1 &&
                       (shamem_read(0xC0F06804) & 0xFFFF) == 0x011B &&
-                      ((cm_m >= 4 && cm_m <= 6) || cm_m == 13));
+                      ((cm_m >= 4 && cm_m <= 6) || cm_m == 15));
     int in_x1_hfps = (lv_dispsize == 1 &&
                       (shamem_read(0xC0F06804) & 0xFFFF) == 0x011B &&
                       (cm_m >= 10 && cm_m <= 12) &&
@@ -731,7 +743,7 @@ static void cm_update_x5_bars(void)
     /* 2.3K (crop_rec stripe16): Eeko frame 720x396 (0x402 V 33:106, ROI MOVS R1,#198 x2) -> 42/42. */
     /* Eeko ROI-H halfword (uncached): 1.1.3 0x01E17D0E, 1.2.3 0x01E17E30 (crop_rec cm_fw eeko_roi_h) */
     uint16_t roi_h = *(volatile uint16_t *)(cam_5d3_123 ? 0x41E17E30 : 0x41E17D0E);
-    int in_x5_lbox = (lv_dispsize == 5 && ((cm_m == 8 && roi_h == 0x2196) || (cm_m == 7 && roi_h == 0x21C6) || (cm_m == 9 && roi_h == 0x218A)));
+    int in_x5_lbox = (lv_dispsize == 5 && ((cm_m == 8 && roi_h == 0x2196) || (cm_m == 7 && roi_h == 0x21C6) || (cm_m == 9 && (roi_h == 0x218A || roi_h == 0x219F))));
     if (in_x5_lbox) in_x5_cm = 0;
 
     /* Canon dialogs (ISO, Q, ...): other modes keep their bars off. The hi-res letterbox rows are
@@ -756,27 +768,41 @@ static void cm_update_x5_bars(void)
         }
         else if (in_x5_lbox)
         {
-            bar_top = (cm_m == 7) ? 42 : (cm_m == 9) ? 102 : 90;
+            bar_top = (cm_m == 7) ? 42 : (cm_m == 9) ? (roi_h == 0x219F ? 81 : 102) : 90; /* 0x219F: Direct stitched 318 lines */
             bar_bot = bar_top;
         }
         else if (in_x1_hfps)
         {
             bar_top = 118;
             bar_bot = 118;
+            /* crop_rec HFR test (400 lines, C0F06804 hi = 430): SSLT writes 352 lines, the 244-line Eeko frame is valid
+             * for its first ~131 lines only -> mask the stale part below. */
+            if ((shamem_read(0xC0F06804) >> 16) < 600)
+                bar_bot = 232;
         }
         else
         {
-            /* Modes 4-6 (1x3 tall in x1): 3:1 L0 skip + -0x330000 centering places top at y=133.
-             * Height scales with active FPS (24p: 1920 -> 204px, 25p: 1728 -> 182px, 30p: 1536 -> 160px),
-             * so bottom & side masks track the active FPS to hide the unwritten L0 tail below the image. */
+            /* Modes 4-6 (1x3 tall in x1): bars = the recorded rows. crop_rec shifts the read window (cm_x1_lcd_shift,
+             * 32/80/112 HD rows) so the picture is centred: LCD row = (raw row + ~795) / 7.94 + shift (measured
+             * IMG_4094/4098 vs M21-1355/1440). 24p rows 46..1966 -> 119..360, 25p 30..1758 -> 134..352,
+             * 30p 30..1566 -> 146..340. */
             uint32_t fm = MEM(LV_STATE_5D3 + 0x04);
-            int ty = (cm_m == 13) ? ((fm == 4) ? 2040 : (fm == 3) ? 1768 : 1536)
+            int ty = (cm_m == 15) ? 2270
                                   : ((fm == 4) ? 1920 : (fm == 3) ? 1728 : (fm == 2) ? 1536 : 1260);
             int rw = (cm_m == 4)  ? (((ty * 16 / 27) + 8) & ~15) :
                      (cm_m == 5)  ? (((ty * 47 / 60) + 8) & ~15) :
-                     (cm_m == 13) ? ((fm == 4) ? 1808 : (fm == 3) ? 1568 : 1360) : 1920;
-            bar_top = 130;
-            bar_bot = (fm == 4) ? 153 : (fm == 3) ? 175 : (fm == 2) ? 197 : 227;
+                     1920;
+            bar_top = (fm == 4) ? 119 : (fm == 3) ? 134 : (fm == 2) ? 146 : 130;
+            bar_bot = (fm == 4) ? 120 : (fm == 3) ? 128 : (fm == 2) ? 140 : 227;
+            if (cm_m == 15)
+            {
+                /* crop_rec.c cm_shv d18 (240 HD rows): recorded rows 30..2298 -> LCD 95..381 */
+                bar_top = 95;
+                bar_bot = 99;
+                /* MJPEG MOV clip running: the double-pass LCD frame has ~12 garbage (cyan) rows above
+                 * the bar (LCD ~370..382, IMG_4111; the MOV itself is clean) -> cover from row 367 */
+                if (cm_mjpeg_running) bar_bot = 113;
+            }
             bar_w = (rw < 1920) ? ((720 - (720 * rw) / 1920) / 2) : 0;
         }
         int bar_h = (bar_top << 8) | bar_bot;
@@ -880,7 +906,7 @@ static void refresh_cropmarks()
         }
 
         if (cam_5d3 && lv_dispsize == 1 &&
-            (((cm_get_shared_mode() >= 4 && cm_get_shared_mode() <= 6) || cm_get_shared_mode() == 13) ||
+            (((cm_get_shared_mode() >= 4 && cm_get_shared_mode() <= 6) || cm_get_shared_mode() == 15) ||
              (cm_get_shared_mode() >= 10 && cm_get_shared_mode() <= 12 && MEM(LV_STATE_5D3 + 0x08) == 1)))
         {
             reset_movie_cropmarks();
@@ -1073,7 +1099,7 @@ void update_resolution_params()
         }
     }
     else if (cam_5d3 && lv_dispsize == 1 && (shamem_read(0xC0F06804) & 0xFFFF) == 0x011B &&
-             ((cm_mode >= 4 && cm_mode <= 6) || cm_mode == 13))
+             ((cm_mode >= 4 && cm_mode <= 6) || cm_mode == 15))
     {
         raw_capture_info.binning_x = 3;
         raw_capture_info.skipping_x = 0;
@@ -1081,15 +1107,20 @@ void update_resolution_params()
         raw_capture_info.skipping_y = 0;
         /* 1x3 tall (CMOS[1]=0x388 starts below top dark transition): skip_top 30 gives 2064 -> 2048 clean lines */
         raw_info.active_area.y1 = ((shamem_read(0xC0F06804) >> 16) > 0x600) ? 30 : 60;
+        /* Vertical centring (crop_rec.c cm_get_tall_params, 2026-12-21): crop_rec reads 16 (24p)
+         * extra rows at the top; skipping them centres the recorded rows on the sensor (stock 1080p reference). */
+        if (cm_mode >= 4 && cm_mode <= 6)
+        {
+            uint32_t fm = MEM(LV_STATE_5D3 + 0x04);
+            uint32_t rh = (shamem_read(0xC0F06804) >> 16);
+            if (fm == 4 && rh == 0x528u + 678u) raw_info.active_area.y1 = 46;
+        }
         raw_info.jpeg.y = raw_info.active_area.y1;
         raw_info.jpeg.height = raw_info.height - raw_info.active_area.y1;
         max_res_x = MIN(max_res_x, 1920);
         max_res_y = raw_info.jpeg.height & ~1;
-        if (max_res_y == 1770) max_res_y = 1768;
         if (max_res_y == 1922) max_res_y = 1920;
-        if (max_res_y == 2042) max_res_y = 2040;
         if (max_res_y == 2050) max_res_y = 2048;
-        if (max_res_y == 2162) max_res_y = 2160;
         if (max_res_y == 2272) max_res_y = 2270;
         cm_preset = cm_mode;
     }
@@ -1126,15 +1157,15 @@ void update_resolution_params()
         res_x = max_res_x;
         res_y = max_res_y;
     }
-    else if ((cm_preset >= 4 && cm_preset <= 6) || cm_preset == 13)
+    else if ((cm_preset >= 4 && cm_preset <= 6) || cm_preset == 15)
     {
         /* res_y multiple of 4 and res_x multiple of 16 keep W*BPP/8*H a multiple of 16 bytes for
          * 10/12/14-bit uncompressed too (EDMAC) */
-        if (cm_preset == 13)
+        if (cm_preset == 15)
         {
-            /* Tall Scope 2040p (24p: 1808x2040 -> 5424x2040) */
-            res_y = MIN(max_res_y, 2040) & ~3;
-            res_x = MIN((res_y >= 2000) ? 1808 : (res_y >= 1700) ? 1568 : 1360, max_res_x & ~15);
+            /* 5.7K 2270p (Danne timing): 1920x2270 raw -> 5760x2270 desqueezed (full sensor width) */
+            res_y = MIN(max_res_y, 2270) & ~3;
+            res_x = max_res_x & ~15;
         }
         else
         {
@@ -1374,7 +1405,7 @@ static MENU_UPDATE_FUNC(write_speed_update)
  * the tables below (one per digital-gain bit depth, 15 symbols, max length 10, all-ones
  * code reserved like Canon's) were built offline from 36 5D3 clips, ISO 100-5000.
  * RAM only: written at recording start, Canon's table restored at recording end. */
-static CONFIG_INT("raw.lj92.huff", lj92_huff_opt, 0);
+static CONFIG_INT("raw.lj92.huff", lj92_huff_opt, 2);   /* default: Dynamic (v0.6.0) */
 
 /* Canon's table is not stored here: we only check the standard CRC-32 of the two RAM
  * tables (Table0 + Table1, 96 bytes; same on 1.1.3 and 1.2.3), keep the camera's own copy
@@ -1451,6 +1482,8 @@ static int lj92_eff_bpp()
  * every LJ92_DYN_PERIOD frames by a low-priority task while recording. A new table is
  * used only if its estimated size is at least 1% smaller on the same sample.
  * compress_task copies a ready table into RAM between two frames (encoder idle).
+ * EOS M has no free DryOS task slot for that task: there, compress_task itself measures a slice of
+ * every frame while the hardware encodes it (lj92_dyn_slice).
  * Offline study: docs/LJ92_DYNAMIC_HUFFMAN.md (about -14% vs Optimized on moving footage). */
 #define LJ92_DYN_PERIOD 8
 #define LJ92_NSYM       15      /* SSSS 0..14 (14-bit samples) */
@@ -1479,48 +1512,48 @@ static inline int lj92_ssss(int d)
  * 2 components (even/odd columns), predictor 1 = same colour 2 pixels to the left.
  * Rows y % 16 in {0, 1}, so both Bayer row types are seen. Rows are copied to a cached
  * buffer first (the source is uncacheable). */
-static uint32_t lj92_dyn_hist(uint8_t * buf, int src_w, int x0, int y0, int w, int h, uint32_t * hist)
+static uint32_t lj92_hist_row(const uint8_t * row, int nb, uint32_t * hist)
 {
     static uint32_t rowbuf[2048];   /* 8 KB: up to 4680 pixels per row */
+    if (nb * 14 > (int) sizeof(rowbuf)) nb = sizeof(rowbuf) / 14;
+    memcpy(rowbuf, row, nb * 14);
+    struct raw_pixblock * p = (struct raw_pixblock *) rowbuf;
+    int pe = 0, po = 0;
+    for (int i = 0; i < nb; i++, p++)
+    {
+        int a = p->a;
+        int b = p->b_lo | (p->b_hi << 12);
+        int c = p->c_lo | (p->c_hi << 10);
+        int d = p->d_lo | (p->d_hi << 8);
+        int e = p->e_lo | (p->e_hi << 6);
+        int f = p->f_lo | (p->f_hi << 4);
+        int g = p->g_lo | (p->g_hi << 2);
+        int k = p->h;
+        if (i)
+        {
+            hist[lj92_ssss(a - pe)]++;
+            hist[lj92_ssss(b - po)]++;
+        }
+        hist[lj92_ssss(c - a)]++;
+        hist[lj92_ssss(d - b)]++;
+        hist[lj92_ssss(e - c)]++;
+        hist[lj92_ssss(f - d)]++;
+        hist[lj92_ssss(g - e)]++;
+        hist[lj92_ssss(k - f)]++;
+        pe = g; po = k;
+    }
+    return nb * 8;
+}
+
+static uint32_t lj92_dyn_hist(uint8_t * buf, int src_w, int x0, int y0, int w, int h, uint32_t * hist)
+{
     memset(hist, 0, LJ92_NSYM * sizeof(uint32_t));
     int pitch = src_w * 14 / 8;
-    int nb = w / 8;
-    if (nb * 14 > (int) sizeof(rowbuf)) nb = sizeof(rowbuf) / 14;
     uint32_t n = 0;
 
     for (int yb = 0; yb < h; yb += 16)
-    {
         for (int y = yb; y < yb + 2 && y < h; y++)
-        {
-            memcpy(rowbuf, buf + (y0 + y) * pitch + x0 / 8 * 14, nb * 14);
-            struct raw_pixblock * p = (struct raw_pixblock *) rowbuf;
-            int pe = 0, po = 0;
-            for (int i = 0; i < nb; i++, p++)
-            {
-                int a = p->a;
-                int b = p->b_lo | (p->b_hi << 12);
-                int c = p->c_lo | (p->c_hi << 10);
-                int d = p->d_lo | (p->d_hi << 8);
-                int e = p->e_lo | (p->e_hi << 6);
-                int f = p->f_lo | (p->f_hi << 4);
-                int g = p->g_lo | (p->g_hi << 2);
-                int k = p->h;
-                if (i)
-                {
-                    hist[lj92_ssss(a - pe)]++;
-                    hist[lj92_ssss(b - po)]++;
-                }
-                hist[lj92_ssss(c - a)]++;
-                hist[lj92_ssss(d - b)]++;
-                hist[lj92_ssss(e - c)]++;
-                hist[lj92_ssss(f - d)]++;
-                hist[lj92_ssss(g - e)]++;
-                hist[lj92_ssss(k - f)]++;
-                pe = g; po = k;
-            }
-            n += nb * 8;
-        }
-    }
+            n += lj92_hist_row(buf + (y0 + y) * pitch + x0 / 8 * 14, w / 8, hist);
     return n;
 }
 
@@ -1624,22 +1657,15 @@ static int lj92_build(const uint32_t * hist, uint8_t * dht)
     return k == 31;
 }
 
-/* measure one frame; returns 1 and fills lj92_dyn_next if a new table should be used */
-static int lj92_dyn_measure(void * src, int src_w, int x0, int y0, int w, int h, int force)
+/* build a table for this histogram; returns 1 and fills lj92_dyn_next if it should be used */
+static int lj92_dyn_decide(const uint32_t * hist, int force)
 {
-    uint32_t t0 = get_us_clock();
-    uint32_t hist[LJ92_NSYM];
     uint8_t cand[31], len[LJ92_NSYM];
-
-    if (!src || w < 16 || h < 2 || !lj92_dyn_hist(src, src_w, x0, y0, w, h, hist)) return 0;
     if (!lj92_build(hist, cand)) return 0;
 
     lj92_dht_lens(cand, len);
     uint32_t c_new = lj92_cost(hist, len);
     uint32_t c_cur = lj92_cost(hist, lj92_cur_len);
-
-    int us = (int)(get_us_clock() - t0);
-    if (us > lj92_dyn_us_max) lj92_dyn_us_max = us;
     lj92_dyn_meas++;
 
     /* hysteresis: at least 1% smaller (64-bit, costs can reach ~10^7) */
@@ -1649,6 +1675,54 @@ static int lj92_dyn_measure(void * src, int src_w, int x0, int y0, int w, int h,
         return 1;
     }
     return 0;
+}
+
+/* measure one frame; returns 1 and fills lj92_dyn_next if a new table should be used */
+static int lj92_dyn_measure(void * src, int src_w, int x0, int y0, int w, int h, int force)
+{
+    uint32_t t0 = get_us_clock();
+    uint32_t hist[LJ92_NSYM];
+
+    if (!src || w < 16 || h < 2 || !lj92_dyn_hist(src, src_w, x0, y0, w, h, hist)) return 0;
+    int use = lj92_dyn_decide(hist, force);
+
+    int us = (int)(get_us_clock() - t0);
+    if (us > lj92_dyn_us_max) lj92_dyn_us_max = us;
+    return use;
+}
+
+/* EOS M: no task. Called by compress_task while the hardware encodes the frame (lossless_busy_cbr).
+ * Each frame adds a slice of rows to one histogram; after the last row (LJ92_DYN_PERIOD frames, or more
+ * if a slice runs out of time) the table is decided and compress_task writes it before the next frame. */
+#define LJ92_SLICE_US 4000      /* time limit per frame */
+#define LJ92_SLICE_STEP 64      /* row pairs y % 64 in {0, 1}; with 32 the camera needed ~16 frames per measurement (4 ms limit) */
+static int lj92_slice_y = 0;
+
+static void lj92_dyn_slice(void)
+{
+    static uint32_t hist[LJ92_NSYM];
+    if (!lj92_dyn_src || lj92_dyn_pending || lj92_dyn_w < 16) return;
+
+    uint32_t t0 = get_us_clock();
+    int pitch = lj92_dyn_src_w * 14 / 8;
+    int pairs = lj92_dyn_h / LJ92_SLICE_STEP / LJ92_DYN_PERIOD + 1;
+    if (lj92_slice_y == 0) memset(hist, 0, sizeof(hist));
+
+    while (pairs-- > 0 && lj92_slice_y + 2 <= lj92_dyn_h)
+    {
+        for (int y = lj92_slice_y; y < lj92_slice_y + 2; y++)
+            lj92_hist_row((uint8_t *) lj92_dyn_src + (lj92_dyn_y0 + y) * pitch + lj92_dyn_x0 / 8 * 14, lj92_dyn_w / 8, hist);
+        lj92_slice_y += LJ92_SLICE_STEP;
+        if ((int)(get_us_clock() - t0) > LJ92_SLICE_US) break;
+    }
+
+    if (lj92_slice_y + 2 > lj92_dyn_h)
+    {
+        lj92_slice_y = 0;
+        if (lj92_dyn_decide(hist, 0)) lj92_dyn_pending = 1;
+    }
+    int us = (int)(get_us_clock() - t0);
+    if (us > lj92_dyn_us_max) lj92_dyn_us_max = us;
 }
 
 static void lj92_dyn_task()
@@ -1677,11 +1751,11 @@ static void lj92_dyn_task()
 }
 
 /* EOS M 2.0.2 runs with DryOS task_max 104 (cstart 0xFF0C1C10) and all 104 used at idle (RECDBG run 5): a
- * permanent task here leaves raw_rec_task no slot (task_create = 5). Created only once Dynamic is used. */
+ * permanent task here leaves raw_rec_task no slot (task_create = 5), so EOS M never creates it. */
 static void lj92_dyn_task_start()
 {
     static int started = 0;
-    if (started) return;
+    if (started || cam_eos_m) return;       /* EOS M: lj92_dyn_slice instead */
     if (((uint32_t) task_create("lj92_dyn_task", 0x1D, 0x1000, lj92_dyn_task, (void*)0) & 1) == 0) started = 1;
 }
 
@@ -1748,6 +1822,7 @@ static void lj92_huff_apply(int bpp_d)
     if (mode == LJ92_DYN)
     {
         lj92_dyn_task_start();
+        lj92_slice_y = 0;
         lj92_dyn_updates = lj92_dyn_meas = lj92_dyn_us_max = 0;
         lj92_dyn_pending = 0;
         lj92_dyn_src = 0;
@@ -1758,6 +1833,7 @@ static void lj92_huff_apply(int bpp_d)
             UNCACHEABLE(raw_info.buffer), raw_info.width,
             (skip_x + 7) & ~7, skip_y & ~1, res_x, res_y, 1
         );
+        if (cam_eos_m) lj92_dyn_us_max = 0;     /* from here on: longest slice, not the start measurement */
         if (lj92_dyn_start_ok) lj92_huff_write(lj92_dyn_next);
         else if (bpp_d <= 12) lj92_huff_write(lj92_opt_dht[12 - bpp_d]);
         else lj92_huff_write_canon();
@@ -1800,6 +1876,9 @@ void setup_bit_depth_digital_gain(int force_off)
 
     if (gain != applied_gain && ((lv && !gui_menu_shown()) || force_off))
     {
+        /* raw LV is briefly off while Canon restarts LiveView (movie size change, mode switch):
+         * raw_lv_request_digital_gain() would hit ASSERT(lv_raw_enabled). applied_gain stays, the next poll retries. */
+        if (!raw_lv_is_enabled()) return;
         raw_lv_request_digital_gain(gain);
         if (lv) wait_lv_frames(2);
         applied_gain = gain;
@@ -1856,6 +1935,34 @@ static void measure_compression_ratio()
     //ASSERT(measured_compression_ratio);
 }
 
+/* crop_rec sends the address of a static suite pointer, then NULL to
+ * release. Only ShootTask grants access, between polling cycles, after
+ * any idle compression probe has finished. MLV retains ownership. */
+static struct memSuite * volatile * volatile cm_jpeg_request;
+
+static ml_cbr_action cm_jpeg_pool_cbr(const char *event, void *data)
+{
+    uint32_t old = cli();
+    if (!data || (!cm_jpeg_request && cam_5d3 && RAW_IS_IDLE &&
+                  raw_video_enabled && !card_spanning && compress_mq))
+        cm_jpeg_request = data;
+    sei(old);
+    return ML_CBR_STOP;
+}
+
+/* crop_rec 5.7K MJPEG MOV mode owns the REC key (crop_rec notifies on change and once a second). */
+static ml_cbr_action cm_mjpeg_rec_cbr(const char *event, void *data)
+{
+    cm_mjpeg_owns_rec = (data != NULL);
+    int run = ((int) data >= 2);
+    int clip = ((int) data == 3);
+    if (clip && !cm_mjpeg_clip) cm_mjpeg_start_ms = get_ms_clock();
+    if (!clip && cm_mjpeg_clip) cm_mjpeg_clip_redraw = 1;   /* clear the clip time at once */
+    cm_mjpeg_clip = clip;
+    cm_mjpeg_running = run;
+    return ML_CBR_STOP;
+}
+
 static int setup_buffers();
 
 extern void raw_set_dirty(void);
@@ -1872,7 +1979,7 @@ void refresh_raw_settings(int force)
     /* if we got the semaphore before raw_rec_task started, all fine */
     /* if we got it afterwards, RAW_IS_IDLE is no longer true => stop */
     /* raw_rec_task is unable to change the state while we have the semaphore */
-    if (!RAW_IS_IDLE) goto end;
+    if (!RAW_IS_IDLE || cm_jpeg_request) goto end;
 
     /* autodetect the resolution (update 4 times per second) */
     static int aux = INT_MIN;
@@ -1929,7 +2036,7 @@ static struct menu_entry * raw_menu_child(const char * name);
 
 static int cm_get_mode_info(int cm_m, int *w, int *h, int *dw, int *dh, const char **ar_str, const char **tag)
 {
-    if (cm_m < 1 || cm_m > 13) return 0;
+    if (cm_m < 1 || cm_m > 14) return 0;
     uint32_t fm = cam_5d3 ? MEM(LV_STATE_5D3 + 0x04) : 4;
     if (cm_m >= 10 && cm_m <= 12 && (!cam_5d3 || MEM(LV_STATE_5D3 + 0x08) != 1))
         return 0;
@@ -1951,14 +2058,7 @@ static int cm_get_mode_info(int cm_m, int *w, int *h, int *dw, int *dh, const ch
         case 10: rw = 1920; rh = (fm == 1) ? 960  : 800;  sx = 1; ar = (fm == 1) ? "2:1"  : "2.40:1"; tg = (fm == 1) ? "50p 3x3" : "60p 3x3"; break;
         case 11: rw = 1920; rh = (fm == 1) ? 1080 : 1040; sx = 1; ar = (fm == 1) ? "16:9" : "1.85:1"; tg = (fm == 1) ? "45p 3x3" : "48p 3x3"; break;
         case 12: rw = 1920; rh = 800;                     sx = 1; ar = "2.40:1";                      tg = (fm == 1) ? "50p 2.40" : "60p 2.40"; break;
-        case 13:
-        {
-            int ty13 = (fm == 4) ? 2040 : (fm == 3) ? 1768 : 1536;
-            rw = (fm == 4) ? 1808 : (fm == 3) ? 1568 : 1360;
-            rh = ty13;
-            sx = 3; ar = "2.66:1"; tg = "5.4K";
-            break;
-        }
+        case 15: rw = 1920; rh = 2270; sx = 3; ar = "2.54:1"; tg = "5.7K"; break;
     }
     if (w)  *w  = rw;
     if (h)  *h  = rh;
@@ -2174,6 +2274,14 @@ static MENU_UPDATE_FUNC(lj92_huff_update)
     {
         MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Only for lossless formats.");
     }
+    /* Bilal's Crop mood (EOS M): the bit depth comes from its own menu, not from Data format */
+    else if (crop_rec_is_enabled() && lj92_huff_mode() && !(lj92_huff_mode() == LJ92_OPT && lj92_eff_bpp() == 14))
+    {
+        if (lj92_huff_msg[0])
+            MENU_SET_WARNING(MENU_WARN_INFO, "%d-bit from Crop mood > Bit-depth. Last REC: %s", lj92_eff_bpp(), lj92_huff_msg);
+        else
+            MENU_SET_WARNING(MENU_WARN_INFO, "Table for %d-bit, set in Crop mood > Bit-depth.", lj92_eff_bpp());
+    }
     /* last-recording status goes to the bottom line: as right-side info it overlaps the value */
     else if (lj92_huff_mode() == LJ92_DYN)
     {
@@ -2243,7 +2351,7 @@ static MENU_UPDATE_FUNC(output_format_update)
         
         if (analog_gain_is_acive() || crop_rec_is_enabled())
         {
-            MENU_SET_WARNING(MENU_WARN_ADVICE, "Use 14...10-bit Lossless from crop mode submenu.");
+            MENU_SET_WARNING(MENU_WARN_ADVICE, "Bit depth is set in Crop mood > Bit-depth, not here.");
         }
     }
 
@@ -2939,7 +3047,17 @@ static LVINFO_UPDATE_FUNC(recording_status)
     }
 
     LVINFO_BUFFER(24);
-    
+
+    /* crop_rec MJPEG MOV clip: elapsed time in the same place and colour as a continuous RAW recording
+     * (crop_rec draws its own label only with global draw off) */
+    if (cm_mjpeg_clip && RAW_IS_IDLE && get_global_draw())
+    {
+        int t = (get_ms_clock() - cm_mjpeg_start_ms) / 1000;
+        snprintf(buffer, sizeof(buffer), "%02d:%02d", t / 60, t % 60);
+        prev_color = item->color_bg = COLOR_GREEN1;
+        return;
+    }
+
     if ((indicator_display != INDICATOR_IN_LVINFO) || RAW_IS_IDLE) return;
     if (!measured_write_speed) return;
 
@@ -2976,6 +3094,13 @@ void show_recording_status()
                 speed[thread] /= 10;
             }
         }
+    }
+
+    /* MJPEG MOV clip time in the top bar: refresh once a second */
+    if ((cm_mjpeg_clip || cm_mjpeg_clip_redraw) && RAW_IS_IDLE && get_global_draw() && liveview_display_idle())
+    {
+        cm_mjpeg_clip_redraw = 0;
+        lens_display_set_dirty();
     }
 
     /* Determine if we should redraw */
@@ -3045,6 +3170,17 @@ static REQUIRES(ShootTask) EXCLUDES(settings_sem)
 unsigned int raw_rec_polling_cbr(unsigned int unused)
 {
     if (!compress_mq) return 0;
+
+    if (cm_jpeg_request && RAW_IS_IDLE && shoot_mem_suite)
+    {
+        take_semaphore(settings_sem, 0);
+        uint32_t old = cli();
+        if (cm_jpeg_request && RAW_IS_IDLE && shoot_mem_suite)
+            *cm_jpeg_request = shoot_mem_suite;
+        sei(old);
+        give_semaphore(settings_sem);
+        return 0;
+    }
 
     raw_lv_request_update();
 
@@ -3132,8 +3268,6 @@ unsigned int raw_rec_polling_cbr(unsigned int unused)
 
     return 0;
 }
-
-static void unhack_liveview_vsync(int unused);
 
 static REQUIRES(LiveViewTask)
 void FAST hack_liveview_vsync()
@@ -3873,7 +4007,7 @@ static void compress_task()
                         lj92_dyn_updates++;
                         lj92_dyn_pending = 0;
                     }
-                    /* let lj92_dyn_task sample this frame */
+                    /* let lj92_dyn_task / lj92_dyn_slice sample this frame */
                     lj92_dyn_src_w = raw_info.width;
                     lj92_dyn_x0 = (skip_x + 7) & ~7;
                     lj92_dyn_y0 = skip_y & ~1;
@@ -3883,6 +4017,9 @@ static void compress_task()
                 }
             }
 
+            if (cam_eos_m)
+                lossless_busy_cbr = (lj92_huff_active && lj92_huff_mode() == LJ92_DYN &&
+                                     raw_recording_state == RAW_RECORDING) ? lj92_dyn_slice : 0;
             int compressed_size = lossless_compress_raw_rectangle(
                 outSuite, fullSizeBuffer,
                 raw_info.width, (skip_x + 7) & ~7, skip_y & ~1,
@@ -4226,7 +4363,7 @@ void init_mlv_chunk_headers(struct raw_info * raw_info)
     if (cam_5d3 && lv_dispsize == 1 && (shamem_read(0xC0F06804) & 0xFFFF) == 0x011B)
     {
         int cm_m = cm_get_shared_mode();
-        if ((cm_m >= 4 && cm_m <= 6) || cm_m == 13)
+        if ((cm_m >= 4 && cm_m <= 6) || cm_m == 15)
         {
             rawc_hdr.binning_x  = 3;
             rawc_hdr.skipping_x = 0;
@@ -4472,6 +4609,31 @@ void init_vsync_vars()
     skipped_frames = 0;
 }
 
+/* 5D3: REC pressed right after a preset / fps change (or from the ML menu). crop_rec pauses and restarts LiveView then;
+ * a recording started in that window has no frames, or stops with "Raw detect error". Hold it until LV is rebuilt and
+ * raw LV + our buffers are back. The state stays RAW_IDLE meanwhile, so the polling CBR can reallocate the buffers. */
+static volatile int raw_rec_waiting = 0;
+static volatile int cm_lv_busy = 0;     /* set by crop_rec ("cm_lv_busy") */
+static ml_cbr_action cm_lv_busy_cbr(const char *event, void *data) { cm_lv_busy = (int)data; return ML_CBR_CONTINUE; }
+static void raw_wait_lv_ready()
+{
+    if (!cam_5d3) return;
+    if ((raw_capture_info.reserved & 0xFFF0u) != 0x5D30u) return;      /* no crop_rec */
+    int quiet = 0;
+    /* normal REC: 60 ms. After a rebuild: 300 ms quiet. Give up after 10 s and let the usual checks decide. */
+    int need = (cm_lv_busy || !lv || lv_paused || gui_menu_shown()) ? 15 : 3;
+    for (int t = 0; t < 500 && quiet < need; t++)
+    {
+        msleep(20);
+        int busy = cm_lv_busy || !lv || lv_paused || gui_menu_shown()
+            || !raw_lv_is_enabled() || (!shoot_mem_suite && !srm_mem_suite);
+        if (!busy) { quiet++; continue; }
+        quiet = 0;
+        if (need == 3) need = 15;
+        if (t % 50 == 5) NotifyBox(1000, "Waiting for LiveView...");
+    }
+}
+
 static REQUIRES(RawRecTask) EXCLUDES(settings_sem)
 void raw_video_rec_task(uint32_t thread)
 {
@@ -4494,11 +4656,19 @@ void raw_video_rec_task(uint32_t thread)
     if (thread == 0)
     {
         /* We are main thread, so set things up... */
+        raw_wait_lv_ready();
 
         /* make sure preview or raw updates are not running */
         /* (they won't start in RAW_PREPARING, but we might catch them running) */
         take_semaphore(settings_sem, 0);
+        if (cm_jpeg_request)
+        {
+            raw_rec_waiting = 0;
+            give_semaphore(settings_sem);
+            return;
+        }
         raw_recording_state = RAW_PREPARING;
+        raw_rec_waiting = 0;
         give_semaphore(settings_sem);
 
         mlv_rec_call_cbr(MLV_REC_EVENT_PREPARING, NULL);
@@ -4617,7 +4787,7 @@ void raw_video_rec_task(uint32_t thread)
     else if (thread == 1)
     {
         /* In this case we are the SD card thread, so wait for the main one to prepare everything */
-        while (raw_recording_state == RAW_PREPARING)
+        while (raw_rec_waiting || raw_recording_state == RAW_PREPARING)
         {
             msleep(10);
         }
@@ -5073,6 +5243,7 @@ cleanup:
 static REQUIRES(GuiMainTask)
 void raw_start_stop()
 {
+    if (cm_jpeg_request) return;
     if (!RAW_IS_IDLE)
     {
         printf("Stopping raw recording...\n");
@@ -5084,8 +5255,11 @@ void raw_start_stop()
         printf("Starting raw recording...\n");
         /* raw_rec_task will change state to RAW_PREPARING */
         gui_stop_menu();
+        if (raw_rec_waiting) return;    /* a REC press is already waiting for LiveView */
+        raw_rec_waiting = 1;
         /* EOS M: DryOS has 104 task slots (task_max) and nearly all are used at idle; say so instead of doing nothing */
         int tc = (int) task_create("raw_rec_task", 0x19, 0x1000, raw_video_rec_task, (void*)0);
+        if (tc & 1) raw_rec_waiting = 0;
         if (tc & 1) NotifyBox(4000, "REC: task_create failed (%d), no free task slot?", tc);
 
         /* Create second thread for SD card with a bit less priority */
@@ -5354,6 +5528,10 @@ unsigned int raw_rec_keypress_cbr(unsigned int key)
 
     /* start/stop recording with the LiveView key */
     int rec_key_pressed = (key == MODULE_KEY_LV || key == MODULE_KEY_REC);
+
+    /* crop_rec MJPEG MOV: leave REC to crop_rec while no raw recording runs */
+    if (rec_key_pressed && cm_mjpeg_owns_rec && RAW_IS_IDLE)
+        return 1;
     
     /* ... or SET on 5D2/50D */
     if (cam_50d || cam_5d2) rec_key_pressed = (key == MODULE_KEY_PRESS_SET);
@@ -5669,7 +5847,7 @@ static unsigned int raw_rec_init()
         CartridgeCancel_works = 1;
         
         default_width_1080p = 2080;
-        default_height_1080p = 2080;
+        default_height_1080p = 2304;
         default_width_x5 = 3744;
         default_height_x5 = 1380;
         default_height_720p = 728;
@@ -5684,7 +5862,7 @@ static unsigned int raw_rec_init()
         CartridgeCancel_works = 1;
         
         default_width_1080p = 2080;
-        default_height_1080p = 2080;
+        default_height_1080p = 2304;
         default_width_x5 = 3744;
         default_height_x5 = 1380;
         default_height_720p = 728;
@@ -5909,6 +6087,9 @@ MODULE_CBRS_START()
     MODULE_CBR(CBR_KEYPRESS_RAW, raw_rec_keypress_cbr_raw, 0)
     MODULE_CBR(CBR_SHOOT_TASK, raw_rec_polling_cbr, 0)
     MODULE_CBR(CBR_DISPLAY_FILTER, raw_rec_update_preview, 0)
+    MODULE_NAMED_CBR("cm_jpeg_pool1", cm_jpeg_pool_cbr)
+    MODULE_NAMED_CBR("cm_mjpeg_rec", cm_mjpeg_rec_cbr)
+    MODULE_NAMED_CBR("cm_lv_busy", cm_lv_busy_cbr)
     MODULE_NAMED_CBR("snd_rec_enabled", h264_proxy_snd_rec_cbr)
 MODULE_CBRS_END()
 
